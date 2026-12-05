@@ -391,7 +391,7 @@ struct RootView: View {
                     }
                 }
                 .task {
-                    if appState.dashboards.isEmpty {
+                    if !appState.hasLiveDashboards || appState.dashboards.isEmpty {
                         await appState.refreshAll()
                     } else {
                         await appState.refreshAlerts(announceNew: false, force: false)

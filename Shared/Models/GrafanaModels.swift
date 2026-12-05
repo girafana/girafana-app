@@ -348,7 +348,7 @@ public struct DashboardEnvelope: Codable, Sendable {
     public let dashboard: DashboardDocument
 }
 
-public struct DashboardDocument: Codable, Sendable {
+public struct DashboardDocument: Codable, Equatable, Sendable {
     public let uid: String?
     public let title: String
     public let tags: [String]?
@@ -356,11 +356,11 @@ public struct DashboardDocument: Codable, Sendable {
     public let templating: TemplatingSection?
 }
 
-public struct TemplatingSection: Codable, Sendable {
+public struct TemplatingSection: Codable, Equatable, Sendable {
     public let list: [TemplateVariable]?
 }
 
-public struct TemplateVariable: Codable, Identifiable, Sendable {
+public struct TemplateVariable: Codable, Equatable, Identifiable, Sendable {
     public let name: String
     public let label: String?
     public let type: String?
@@ -400,7 +400,7 @@ public struct TemplateVariable: Codable, Identifiable, Sendable {
     }
 }
 
-public struct VariableCurrent: Codable, Sendable {
+public struct VariableCurrent: Codable, Equatable, Sendable {
     public let text: JSONValue?
     public let value: JSONValue?
 }
@@ -415,7 +415,7 @@ public struct DatasourceRef: Codable, Hashable, Sendable {
     }
 }
 
-public struct GrafanaPanel: Codable, Identifiable, Sendable {
+public struct GrafanaPanel: Codable, Equatable, Identifiable, Sendable {
     public let id: Int
     public let title: String?
     public let description: String?
@@ -437,14 +437,14 @@ public struct GrafanaPanel: Codable, Identifiable, Sendable {
     }
 }
 
-public struct GridPos: Codable, Sendable {
+public struct GridPos: Codable, Equatable, Sendable {
     public let x: Int?
     public let y: Int?
     public let w: Int?
     public let h: Int?
 }
 
-public struct PanelTarget: Codable, Sendable {
+public struct PanelTarget: Codable, Equatable, Sendable {
     public let refId: String?
     public let datasource: DatasourceRef?
     public let expr: String?
@@ -457,11 +457,11 @@ public struct PanelTarget: Codable, Sendable {
     public let hide: Bool?
 }
 
-public struct FieldConfig: Codable, Sendable {
+public struct FieldConfig: Codable, Equatable, Sendable {
     public let defaults: FieldDefaults?
 }
 
-public struct FieldDefaults: Codable, Sendable {
+public struct FieldDefaults: Codable, Equatable, Sendable {
     public let unit: String?
     public let decimals: Int?
     public let min: Double?
@@ -489,26 +489,26 @@ public struct FieldDefaults: Codable, Sendable {
     }
 }
 
-public struct CustomFieldConfig: Codable, Sendable {
+public struct CustomFieldConfig: Codable, Equatable, Sendable {
     public let drawStyle: String?
 }
 
-public struct ThresholdConfig: Codable, Sendable {
+public struct ThresholdConfig: Codable, Equatable, Sendable {
     public let mode: String?
     public let steps: [ThresholdStep]?
 }
 
-public struct ThresholdStep: Codable, Sendable {
+public struct ThresholdStep: Codable, Equatable, Sendable {
     public let color: String?
     public let value: Double?
 }
 
-public struct ValueMapping: Codable, Sendable {
+public struct ValueMapping: Codable, Equatable, Sendable {
     public let type: String?
     public let options: [String: ValueMappingOption]?
 }
 
-public struct ValueMappingOption: Codable, Sendable {
+public struct ValueMappingOption: Codable, Equatable, Sendable {
     public let text: String?
     public let color: String?
 }
@@ -605,7 +605,7 @@ public enum SemanticColor: String, Codable, Sendable {
     }
 }
 
-public struct StatItem: Identifiable, Sendable, Hashable {
+public struct StatItem: Codable, Identifiable, Sendable, Hashable {
     public let id: String
     public let label: String
     public let formattedValue: String
@@ -630,7 +630,7 @@ public struct StatItem: Identifiable, Sendable, Hashable {
     }
 }
 
-public struct GaugeItem: Identifiable, Sendable, Hashable {
+public struct GaugeItem: Codable, Identifiable, Sendable, Hashable {
     public let id: String
     public let label: String
     public let formattedValue: String
@@ -664,7 +664,7 @@ public struct GaugeItem: Identifiable, Sendable, Hashable {
     }
 }
 
-public struct PieSlice: Identifiable, Sendable, Hashable {
+public struct PieSlice: Codable, Identifiable, Sendable, Hashable {
     public let id: String
     public let label: String
     public let value: Double
@@ -678,7 +678,7 @@ public struct PieSlice: Identifiable, Sendable, Hashable {
     }
 }
 
-public struct TimeSeriesPoint: Identifiable, Sendable, Hashable {
+public struct TimeSeriesPoint: Codable, Identifiable, Sendable, Hashable {
     public let id: Int
     public let date: Date
     public let value: Double
@@ -690,7 +690,7 @@ public struct TimeSeriesPoint: Identifiable, Sendable, Hashable {
     }
 }
 
-public struct TimeSeriesLine: Identifiable, Sendable, Hashable {
+public struct TimeSeriesLine: Codable, Identifiable, Sendable, Hashable {
     public let id: String
     public let name: String
     public let points: [TimeSeriesPoint]
@@ -702,7 +702,7 @@ public struct TimeSeriesLine: Identifiable, Sendable, Hashable {
     }
 }
 
-public struct LogEntry: Identifiable, Sendable, Hashable {
+public struct LogEntry: Codable, Identifiable, Sendable, Hashable {
     public let id: String
     public let timestamp: Date
     public let line: String
@@ -1434,7 +1434,7 @@ public struct DisplayPreferences: Codable, Sendable, Equatable {
 }
 
 /// Resolved typography and spacing metrics adapted to screen class (iPhone vs iPad/macOS) and user preferences.
-public struct DisplayMetrics: Sendable {
+public struct DisplayMetrics: Equatable, Sendable {
     public let isWide: Bool
     public let prefs: DisplayPreferences
     /// The system text size (Dynamic Type) relative to the default, on top of the app's own
@@ -1539,7 +1539,7 @@ public struct DisplayMetrics: Sendable {
     }
 }
 
-public enum PanelRenderData: Sendable {
+public enum PanelRenderData: Codable, Equatable, Sendable {
     case stat([StatItem])
     case gauge([GaugeItem])
     case barGauge([GaugeItem])

@@ -17,20 +17,6 @@ struct PaywallRequest: Identifiable, Sendable {
     let feature: ProFeature?
 }
 
-/// In-memory snapshot of a loaded dashboard so swiping back to a recently visited dashboard
-/// renders immediately without flashing a loading spinner or re-querying Grafana right away.
-struct CachedDashboardState {
-    let serverID: UUID?
-    let dashboardUID: String
-    let document: DashboardDocument
-    var panelData: [Int: PanelRenderData]
-    var variableValues: [String: String]
-    var dynamicVariableOptions: [String: [String]]
-    var timeRange: TimeRangePreset
-    var loadDurationMs: Int?
-    var updatedAt: Date
-}
-
 @MainActor
 @Observable
 final class AppState {
@@ -86,6 +72,10 @@ final class AppState {
     var isLoadingDashboards = false
     var isLoadingAlerts = false
     var lastError: String?
+    /// True once the active server's dashboard list has been fetched live in this session (false
+    /// while displaying a disk-cached list on launch so startup still refreshes in the background).
+    var hasLiveDashboards = false
+    var dashboardsUpdatedAt: Date?
 
     // iCloud Sync state
     var isICloudSyncEnabled: Bool = true
@@ -111,10 +101,13 @@ final class AppState {
     private var layoutSaveTask: Task<Void, Never>?
     @ObservationIgnored private var dashboardCache: [String: CachedDashboardState] = [:]
     @ObservationIgnored private var dashboardCacheOrder: [String] = []
+    @ObservationIgnored private var serverCatalogCache: [UUID: CachedServerCatalog] = [:]
+    @ObservationIgnored private var cacheHydrationTask: Task<Void, Never>?
     private static let maxCachedDashboards = 10
 
     private let store = CredentialStore.shared
     private let syncEngine = CloudSyncEngine.shared
+    private let cacheStore: DashboardCacheStore
 
     var activeServer: ServerProfile? {
         if let activeServerID, let match = servers.first(where: { $0.id == activeServerID }) {
@@ -258,8 +251,12 @@ final class AppState {
         return min(1, max(0, elapsed / total))
     }
 
-    init() {
+    init(cacheStore: DashboardCacheStore = .shared) {
+        self.cacheStore = cacheStore
         reloadFromStore()
+        if let activeServerID, activeServer?.isDemo != true {
+            scheduleCacheHydration(for: activeServerID)
+        }
     }
 
     func reloadFromStore() {
@@ -418,13 +415,27 @@ final class AppState {
 
         let activeChanged = (previousActiveID != activeServerID)
         if activeChanged || (!wasConfigured && isConfigured) {
+            hasLiveDashboards = false
             if !isConfigured {
                 dashboards = []
                 datasources = []
+                dashboardsUpdatedAt = nil
                 alertsSnapshot = AlertsSnapshot(activeAlerts: [], rules: [])
             } else {
                 if activeChanged {
                     alertsSnapshot = activeServerID.flatMap { alertsByServer[$0] } ?? AlertsSnapshot(activeAlerts: [], rules: [])
+                    if let sid = activeServerID {
+                        if let cached = serverCatalogCache[sid] {
+                            dashboards = cached.dashboards
+                            datasources = cached.datasources
+                            dashboardsUpdatedAt = cached.updatedAt
+                        } else {
+                            dashboards = []
+                            datasources = []
+                            dashboardsUpdatedAt = nil
+                            scheduleCacheHydration(for: sid)
+                        }
+                    }
                 }
                 refreshNonce += 1
                 Task { await refreshAll() }
@@ -465,14 +476,43 @@ final class AppState {
         LocalLayoutPreferences.makeDashboardKey(serverID: serverID ?? activeServerID, dashboardUID: dashboardUID)
     }
 
-    // MARK: - In-Memory Dashboard Cache
+    // MARK: - Two-Tier Dashboard & Catalog Cache (L1 RAM + L2 Background Disk)
 
     func cachedDashboard(for dashboardUID: String, serverID: UUID? = nil) -> CachedDashboardState? {
         let key = dashboardLayoutKey(for: dashboardUID, serverID: serverID)
         return dashboardCache[key]
     }
 
+    /// Reads a cached dashboard snapshot from L1 RAM first, falling back to L2 disk off `@MainActor`.
+    func loadCachedDashboard(for dashboardUID: String, serverID: UUID? = nil) async -> CachedDashboardState? {
+        let targetServerID = serverID ?? activeServerID
+        if let hit = cachedDashboard(for: dashboardUID, serverID: targetServerID) {
+            return hit
+        }
+        guard targetServerID != ServerProfile.demoServerID else { return nil }
+        let storeRef = cacheStore
+        let diskHit = await storeRef.loadDashboard(uid: dashboardUID, serverID: targetServerID)
+        guard let diskHit else { return nil }
+        // Promote disk hit into L1 without clobbering a fresher snapshot that arrived meanwhile.
+        if let existing = cachedDashboard(for: dashboardUID, serverID: targetServerID),
+           existing.updatedAt >= diskHit.updatedAt
+        {
+            return existing
+        }
+        storeInMemoryDashboardCache(diskHit)
+        return diskHit
+    }
+
     func cacheDashboard(_ snapshot: CachedDashboardState) {
+        storeInMemoryDashboardCache(snapshot)
+        guard snapshot.serverID != ServerProfile.demoServerID else { return }
+        let storeRef = cacheStore
+        Task.detached(priority: .utility) {
+            await storeRef.saveDashboard(snapshot)
+        }
+    }
+
+    private func storeInMemoryDashboardCache(_ snapshot: CachedDashboardState) {
         let key = dashboardLayoutKey(for: snapshot.dashboardUID, serverID: snapshot.serverID)
         dashboardCache[key] = snapshot
         dashboardCacheOrder.removeAll { $0 == key }
@@ -483,6 +523,64 @@ final class AppState {
         }
     }
 
+    private func cacheServerCatalog(
+        serverID: UUID,
+        dashboards: [DashboardSummary],
+        datasources: [DatasourceInfo],
+        updatedAt: Date = Date()
+    ) {
+        let catalog = CachedServerCatalog(
+            serverID: serverID,
+            dashboards: dashboards,
+            datasources: datasources,
+            updatedAt: updatedAt
+        )
+        serverCatalogCache[serverID] = catalog
+        guard serverID != ServerProfile.demoServerID else { return }
+        let storeRef = cacheStore
+        Task.detached(priority: .utility) {
+            await storeRef.saveCatalog(catalog)
+        }
+    }
+
+    /// Warms the dashboard list and most recent dashboard snapshots for `serverID` from disk on a
+    /// background thread so launch and server switches render immediately with zero main-thread I/O.
+    func scheduleCacheHydration(for serverID: UUID) {
+        guard serverID != ServerProfile.demoServerID else { return }
+        cacheHydrationTask?.cancel()
+        let storeRef = cacheStore
+        let maxRecent = Self.maxCachedDashboards
+        cacheHydrationTask = Task { [weak self] in
+            async let diskCatalog = storeRef.loadCatalog(for: serverID)
+            async let diskDashboards = storeRef.loadRecentDashboards(for: serverID, limit: maxRecent)
+            let (catalog, recent) = await (diskCatalog, diskDashboards)
+            guard !Task.isCancelled, let self else { return }
+
+            if let catalog {
+                if self.serverCatalogCache[serverID] == nil {
+                    self.serverCatalogCache[serverID] = catalog
+                }
+                if self.activeServerID == serverID, self.dashboards.isEmpty {
+                    self.dashboards = catalog.dashboards
+                    self.datasources = catalog.datasources
+                    self.dashboardsUpdatedAt = catalog.updatedAt
+                    self.cachedPrometheusUIDsByServer[serverID] = catalog.datasources
+                        .filter { $0.type == "prometheus" }
+                        .map(\.uid)
+                }
+            }
+
+            // Insert oldest-first so the most recently used snapshot ends up at the MRU tail.
+            for snapshot in recent.reversed() {
+                let key = self.dashboardLayoutKey(for: snapshot.dashboardUID, serverID: snapshot.serverID)
+                if let existing = self.dashboardCache[key], existing.updatedAt >= snapshot.updatedAt {
+                    continue
+                }
+                self.storeInMemoryDashboardCache(snapshot)
+            }
+        }
+    }
+
     func clearDashboardCache(for serverID: UUID? = nil) {
         if let serverID {
             let removedKeys = Set(dashboardCache.compactMap { $0.value.serverID == serverID ? $0.key : nil })
@@ -490,9 +588,15 @@ final class AppState {
                 dashboardCache.removeValue(forKey: key)
             }
             dashboardCacheOrder.removeAll { removedKeys.contains($0) }
+            serverCatalogCache.removeValue(forKey: serverID)
         } else {
             dashboardCache.removeAll()
             dashboardCacheOrder.removeAll()
+            serverCatalogCache.removeAll()
+        }
+        let storeRef = cacheStore
+        Task.detached(priority: .utility) {
+            await storeRef.clear(for: serverID)
         }
     }
 
@@ -505,6 +609,11 @@ final class AppState {
             dashboardCache.removeValue(forKey: key)
         }
         dashboardCacheOrder.removeAll { removedKeys.contains($0) }
+        serverCatalogCache = serverCatalogCache.filter { validServerIDs.contains($0.key) }
+        let storeRef = cacheStore
+        Task.detached(priority: .utility) {
+            await storeRef.prune(keepingServerIDs: validServerIDs)
+        }
     }
 
     func dashboardLayout(for dashboardUID: String, serverID: UUID? = nil) -> DashboardLayoutState {
@@ -724,6 +833,8 @@ final class AppState {
         dashboards = dashes.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         refreshPinnedDashboardMetadata(for: demoProfile.id, dashboards: dashboards)
         datasources = sources
+        hasLiveDashboards = true
+        dashboardsUpdatedAt = Date()
         alertsByServer[demoProfile.id] = snapshot
         alertsSnapshot = snapshot
         refreshNonce += 1
@@ -936,6 +1047,10 @@ final class AppState {
             dashboards = dashes.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
             refreshPinnedDashboardMetadata(for: savedProfile.id, dashboards: dashboards)
             datasources = sources
+            hasLiveDashboards = true
+            let now = Date()
+            dashboardsUpdatedAt = now
+            cacheServerCatalog(serverID: savedProfile.id, dashboards: dashboards, datasources: sources, updatedAt: now)
             lastError = nil
             refreshNonce += 1
         } else {
@@ -1044,6 +1159,10 @@ final class AppState {
             dashboards = dashes.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
             refreshPinnedDashboardMetadata(for: id, dashboards: dashboards)
             datasources = sources
+            hasLiveDashboards = true
+            let now = Date()
+            dashboardsUpdatedAt = now
+            cacheServerCatalog(serverID: id, dashboards: dashboards, datasources: sources, updatedAt: now)
             lastError = nil
             refreshNonce += 1
             reloadWidgets()
@@ -1109,8 +1228,19 @@ final class AppState {
         activeServerID = serverID
         hasToken = (target.isDemo || target.authMethod == .anonymous) ? true : hasToken
         favorites = store.loadFavorites(for: serverID)
-        dashboards = []
-        datasources = []
+        hasLiveDashboards = false
+        if let cachedCatalog = serverCatalogCache[serverID] {
+            dashboards = cachedCatalog.dashboards
+            datasources = cachedCatalog.datasources
+            dashboardsUpdatedAt = cachedCatalog.updatedAt
+        } else {
+            dashboards = []
+            datasources = []
+            dashboardsUpdatedAt = nil
+            if !target.isDemo {
+                scheduleCacheHydration(for: serverID)
+            }
+        }
         activeDashboardUID = nil
         self.pendingDashboardUID = pendingDashboardUID
         lastError = nil
@@ -1200,17 +1330,29 @@ final class AppState {
         if wasActive {
             stopRotation()
             activeServerID = store.loadActiveServerID()
+            hasLiveDashboards = false
             if let next = activeServer {
                 hasToken = store.hasCredentials(for: next)
                 favorites = store.loadFavorites(for: next.id)
                 alertsSnapshot = alertsByServer[next.id] ?? AlertsSnapshot(activeAlerts: [], rules: [])
+                if let cached = serverCatalogCache[next.id] {
+                    dashboards = cached.dashboards
+                    datasources = cached.datasources
+                    dashboardsUpdatedAt = cached.updatedAt
+                } else {
+                    dashboards = []
+                    datasources = []
+                    dashboardsUpdatedAt = nil
+                    scheduleCacheHydration(for: next.id)
+                }
             } else {
                 hasToken = false
                 favorites = []
                 alertsSnapshot = AlertsSnapshot(activeAlerts: [], rules: [])
+                dashboards = []
+                datasources = []
+                dashboardsUpdatedAt = nil
             }
-            dashboards = []
-            datasources = []
             activeDashboardUID = nil
             pendingDashboardUID = nil
             lastError = nil
@@ -1240,9 +1382,23 @@ final class AppState {
                 let client = try await self.makeClientAsync(for: targetServerID)
                 guard !Task.isCancelled, self.activeServerID == targetServerID else { return }
 
-                async let fetchedDashboards = client.listDashboards()
-                async let fetchedDatasources = client.listDatasources()
-                let (dashes, sources) = try await (fetchedDashboards, fetchedDatasources)
+                // Fetch, sort, and derive datasource indices entirely off `@MainActor`.
+                let fetched = try await Task.detached(priority: .userInitiated) { () async throws -> (
+                    dashboards: [DashboardSummary],
+                    datasources: [DatasourceInfo],
+                    prometheusUIDs: [String],
+                    defaultLokiUID: String?
+                ) in
+                    async let fetchedDashboards = client.listDashboards()
+                    async let fetchedDatasources = client.listDatasources()
+                    let (dashes, sources) = try await (fetchedDashboards, fetchedDatasources)
+                    let sorted = dashes.sorted {
+                        $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+                    }
+                    let promUIDs = sources.filter { $0.type == "prometheus" }.map(\.uid)
+                    let lokiUID = sources.first(where: { $0.type == "loki" })?.uid
+                    return (sorted, sources, promUIDs, lokiUID)
+                }.value
 
                 // Guard against server switch or newer refresh completing while this request was in flight
                 guard !Task.isCancelled,
@@ -1250,14 +1406,25 @@ final class AppState {
                       self.activeRefreshGeneration == generation
                 else { return }
 
-                self.dashboards = dashes.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+                let now = Date()
+                if self.dashboards != fetched.dashboards {
+                    self.dashboards = fetched.dashboards
+                }
                 self.refreshPinnedDashboardMetadata(for: targetServerID, dashboards: self.dashboards)
-                self.datasources = sources
-                self.cachedPrometheusUIDsByServer[targetServerID] = sources
-                    .filter { $0.type == "prometheus" }
-                    .map(\.uid)
+                if self.datasources != fetched.datasources {
+                    self.datasources = fetched.datasources
+                }
+                self.hasLiveDashboards = true
+                self.dashboardsUpdatedAt = now
+                self.cacheServerCatalog(
+                    serverID: targetServerID,
+                    dashboards: fetched.dashboards,
+                    datasources: fetched.datasources,
+                    updatedAt: now
+                )
+                self.cachedPrometheusUIDsByServer[targetServerID] = fetched.prometheusUIDs
                 if var current = self.activeServer, current.defaultLokiUID == nil,
-                   let loki = sources.first(where: { $0.type == "loki" })?.uid
+                   let loki = fetched.defaultLokiUID
                 {
                     current.defaultLokiUID = loki
                     let updated = current
@@ -1813,6 +1980,8 @@ final class AppState {
     }
 
     func signOut(disableICloudSync: Bool = true) {
+        cacheHydrationTask?.cancel()
+        cacheHydrationTask = nil
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
         activeAlertsTask?.cancel()
@@ -1833,6 +2002,8 @@ final class AppState {
         hasToken = false
         dashboards = []
         datasources = []
+        hasLiveDashboards = false
+        dashboardsUpdatedAt = nil
         favorites = []
         pinnedPanels = []
         pinnedDashboards = []

@@ -1889,6 +1889,115 @@ final class GirafanaTests: XCTestCase {
         XCTAssertEqual(expiringTask.completionResults, [false])
     }
     #endif
+
+    func testPanelRenderDataCodableAndEquatableRoundTrip() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let samples: [PanelRenderData] = [
+            .stat([StatItem(id: "s1", label: "CPU", formattedValue: "42%", rawValue: 42, color: .green, sparkline: [10, 20, 42])]),
+            .gauge([GaugeItem(id: "g1", label: "Mem", formattedValue: "70%", rawValue: 70, minValue: 0, maxValue: 100, color: .yellow)]),
+            .barGauge([GaugeItem(id: "b1", label: "Disk", formattedValue: "85%", rawValue: 85, minValue: 0, maxValue: 100, color: .red)]),
+            .pieChart([PieSlice(id: "p1", label: "API", value: 120, formattedValue: "120")]),
+            .timeSeries([TimeSeriesLine(id: "l1", name: "req/s", points: [TimeSeriesPoint(id: 0, date: now, value: 12.5)])], barStyle: false, unit: "reqps", decimals: 1),
+            .table(columns: ["Host", "Status"], rows: [["web-1", "OK"]]),
+            .logs([LogEntry(id: "log1", timestamp: now, line: "started", labels: ["level": "info"])]),
+            .empty,
+            .error("timeout"),
+        ]
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+
+        let encoded = try encoder.encode(samples)
+        let decoded = try decoder.decode([PanelRenderData].self, from: encoded)
+        XCTAssertEqual(decoded, samples)
+    }
+
+    func testDashboardCacheStorePersistsEvictsAndPrunesOnDisk() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-cache-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 3)
+        let serverA = UUID()
+        let serverB = UUID()
+
+        let catalog = CachedServerCatalog(
+            serverID: serverA,
+            dashboards: [DashboardSummary(uid: "d1", title: "Overview")],
+            datasources: [DatasourceInfo(id: 1, uid: "prom", name: "Prometheus", type: "prometheus", isDefault: true)],
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        await store.saveCatalog(catalog)
+        let loadedCatalog = await store.loadCatalog(for: serverA)
+        XCTAssertEqual(loadedCatalog?.dashboards.map(\.uid), ["d1"])
+        XCTAssertEqual(loadedCatalog?.datasources.map(\.uid), ["prom"])
+
+        func makeSnapshot(uid: String, serverID: UUID) -> CachedDashboardState {
+            CachedDashboardState(
+                serverID: serverID,
+                dashboardUID: uid,
+                document: DashboardDocument(uid: uid, title: "Title \(uid)", tags: nil, panels: nil, templating: nil),
+                panelData: [1: .stat([StatItem(id: "x", label: "Val", formattedValue: "99", rawValue: 99, color: .green)])],
+                variableValues: ["env": "prod"],
+                dynamicVariableOptions: ["env": ["prod", "staging"]],
+                timeRange: .h6,
+                loadDurationMs: 35,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        }
+
+        // Save 4 snapshots with a 3-file disk cap; oldest file should be pruned.
+        for i in 0..<4 {
+            await store.saveDashboard(makeSnapshot(uid: "d\(i)", serverID: serverA))
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        let recent = await store.loadRecentDashboards(for: serverA, limit: 10)
+        XCTAssertEqual(recent.count, 3)
+        XCTAssertTrue(recent.contains(where: { $0.dashboardUID == "d3" }))
+
+        // Server-scoped pruning removes serverB while preserving serverA.
+        await store.saveDashboard(makeSnapshot(uid: "other", serverID: serverB))
+        await store.prune(keepingServerIDs: [serverA])
+        let removedB = await store.loadDashboard(uid: "other", serverID: serverB)
+        XCTAssertNil(removedB)
+
+        await store.clear(for: serverA)
+        let clearedCatalog = await store.loadCatalog(for: serverA)
+        XCTAssertNil(clearedCatalog)
+    }
+
+    @MainActor
+    func testAppStateLoadsDashboardFromDiskCacheAndPromotesToMemory() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-appstate-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 20)
+        let serverID = UUID()
+        let snapshot = CachedDashboardState(
+            serverID: serverID,
+            dashboardUID: "disk-only",
+            document: DashboardDocument(uid: "disk-only", title: "Disk Cached", tags: nil, panels: nil, templating: nil),
+            panelData: [7: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h1,
+            loadDurationMs: 50,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        await diskStore.saveDashboard(snapshot)
+
+        let state = AppState(cacheStore: diskStore)
+        state.activeServerID = serverID
+        XCTAssertNil(state.cachedDashboard(for: "disk-only", serverID: serverID))
+
+        let hydrated = await state.loadCachedDashboard(for: "disk-only", serverID: serverID)
+        XCTAssertEqual(hydrated?.document.title, "Disk Cached")
+        XCTAssertEqual(hydrated?.panelData, [7: .empty])
+        XCTAssertNotNil(state.cachedDashboard(for: "disk-only", serverID: serverID))
+    }
 }
 
 #if os(iOS)
