@@ -48,11 +48,22 @@ final class AppState {
 
     // Automatic Dashboard Rotation state
     var isRotating = false
-    var isRotationPaused = false
+    var isRotationPaused = false {
+        didSet { rotationHoldChanged() }
+    }
     /// Set while the app isn't in front (on Apple TV): rotation holds still without counting as a
     /// pause the person chose.
-    var isRotationSuspended = false
+    var isRotationSuspended = false {
+        didSet { rotationHoldChanged() }
+    }
+    /// What the countdown shows. The turn itself ends at `rotationDeadline`.
     var rotationSecondsRemaining: Int = 30
+    /// When this turn ends, on a clock that never jumps: rotation switches then, and whatever
+    /// moves with the turn (a scrolling wallboard) times itself against it. nil while nothing
+    /// counts down: not rotating, paused or suspended.
+    private(set) var rotationDeadline: ContinuousClock.Instant?
+    /// What was left of the turn when it was paused or suspended, to the instant.
+    private var rotationTimeHeld: Duration?
     /// Counts the turns a rotating wallboard gives its dashboards: one more each time the
     /// countdown starts over, also when the same dashboard stays up or the remote skips ahead.
     private(set) var rotationTurn = 0
@@ -1352,6 +1363,14 @@ final class AppState {
         rotationPrefs = prefs
         store.saveRotationPreferences(prefs)
         if isRotating {
+            // A shorter interval shortens the turn that's on; a longer one starts with the next.
+            let whole = Duration.seconds(prefs.interval.rawValue)
+            if let deadline = rotationDeadline {
+                rotationDeadline = min(deadline, ContinuousClock.now.advanced(by: whole))
+            }
+            if let held = rotationTimeHeld {
+                rotationTimeHeld = min(held, whole)
+            }
             rotationSecondsRemaining = min(rotationSecondsRemaining, prefs.interval.rawValue)
             GirafanaSystem.setKeepAwake(prefs.keepScreenAwake)
         } else {
@@ -1364,8 +1383,7 @@ final class AppState {
         updated.interval = interval
         rotationPrefs = updated
         store.saveRotationPreferences(updated)
-        rotationSecondsRemaining = interval.rawValue
-        rotationTurn += 1
+        beginRotationTurn()
     }
 
     func startRotation() {
@@ -1375,8 +1393,7 @@ final class AppState {
         selectedTab = .dashboards
         isRotating = true
         isRotationPaused = false
-        rotationSecondsRemaining = rotationPrefs.interval.rawValue
-        rotationTurn += 1
+        beginRotationTurn()
 
         if activeDashboardUID == nil || !playlist.contains(where: { $0.uid == activeDashboardUID }) {
             let firstUID = playlist[0].uid
@@ -1395,6 +1412,8 @@ final class AppState {
         rotationTask = nil
         isRotating = false
         isRotationPaused = false
+        rotationDeadline = nil
+        rotationTimeHeld = nil
         rotationSecondsRemaining = rotationPrefs.interval.rawValue
         GirafanaSystem.setKeepAwake(false)
     }
@@ -1426,25 +1445,69 @@ final class AppState {
         selectedTab = .dashboards
         activeDashboardUID = nextUID
         pendingDashboardUID = nextUID
-        rotationSecondsRemaining = rotationPrefs.interval.rawValue
-        rotationTurn += 1
+        beginRotationTurn()
         if nextUID == previousUID {
             refreshNonce += 1
         }
+    }
+
+    private var rotationHolds: Bool {
+        isRotationPaused || isRotationSuspended
+    }
+
+    /// A whole new turn: for the next dashboard, the same one again, or a new interval.
+    private func beginRotationTurn() {
+        rotationTurn += 1
+        rotationSecondsRemaining = rotationPrefs.interval.rawValue
+        let whole = Duration.seconds(rotationPrefs.interval.rawValue)
+        if isRotating, !rotationHolds {
+            rotationDeadline = ContinuousClock.now.advanced(by: whole)
+            rotationTimeHeld = nil
+        } else {
+            rotationDeadline = nil
+            rotationTimeHeld = isRotating ? whole : nil
+        }
+    }
+
+    /// Paused or suspended: the turn keeps exactly what it had left, and gets it back after.
+    private func rotationHoldChanged() {
+        guard isRotating else { return }
+        let now = ContinuousClock.now
+        if rotationHolds {
+            if let deadline = rotationDeadline {
+                rotationTimeHeld = max(.zero, now.duration(to: deadline))
+                rotationDeadline = nil
+            }
+        } else if rotationDeadline == nil {
+            rotationDeadline = now.advanced(by: rotationTimeHeld ?? .seconds(rotationPrefs.interval.rawValue))
+            rotationTimeHeld = nil
+        }
+    }
+
+    /// Switches when the turn's deadline has come and keeps the countdown's seconds in step
+    /// with it. Returns how long until it's worth looking again, or nil once rotation is off.
+    private func rotationTick() -> Duration? {
+        guard isRotating else { return nil }
+        let look = Duration.milliseconds(250)
+        guard let deadline = rotationDeadline else { return look }
+        let left = ContinuousClock.now.duration(to: deadline)
+        guard left > .zero else {
+            advanceRotation(step: 1)
+            return look
+        }
+        let seconds = Int((Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18).rounded(.up))
+        if rotationSecondsRemaining != seconds {
+            rotationSecondsRemaining = seconds
+        }
+        return min(look, left)
     }
 
     private func restartRotationLoop() {
         rotationTask?.cancel()
         rotationTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self, self.isRotating else { break }
-                if self.isRotationPaused || self.isRotationSuspended { continue }
-                if self.rotationSecondsRemaining > 1 {
-                    self.rotationSecondsRemaining -= 1
-                } else {
-                    self.advanceRotation(step: 1)
-                }
+                guard let nap = self?.rotationTick() else { break }
+                try? await Task.sleep(for: nap)
             }
         }
     }

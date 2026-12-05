@@ -376,10 +376,9 @@ struct DashboardDetailView: View {
         }
         .girafanaWallboardAutoScroll(
             appState.rotationPrefs.scroll,
-            isActive: appState.isRotating && !appState.isRotationPaused && !appState.isRotationSuspended,
+            deadline: appState.rotationDeadline,
             turn: appState.rotationTurn,
-            cycleSeconds: appState.rotationPrefs.interval.rawValue,
-            secondsLeft: { appState.rotationSecondsRemaining }
+            cycleSeconds: appState.rotationPrefs.interval.rawValue
         )
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .onGeometryChange(for: CGFloat.self) { proxy in

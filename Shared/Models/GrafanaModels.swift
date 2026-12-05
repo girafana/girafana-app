@@ -1220,8 +1220,9 @@ public enum WallboardScroll: String, CaseIterable, Identifiable, Codable, Sendab
     }
 }
 
-/// When a rotating wallboard moves a tall dashboard, worked out from the time its turn has left
-/// so that the end is on screen, and stands still for a moment, before the wallboard switches.
+/// When a rotating wallboard moves a tall dashboard: a schedule worked out from the time its
+/// turn has left, so that the end is on screen, and stands still for a moment, before the
+/// wallboard switches. Nothing in it runs past the end of the turn.
 public enum WallboardScrollTiming {
     /// How long the top and the end stand still, when the turn has room for it.
     public static let hold: Double = 4
@@ -1229,46 +1230,90 @@ public enum WallboardScrollTiming {
     public static let moveSeconds: Double = 1
     /// A stop shorter than this can't be read, so a short turn makes fewer, longer moves instead.
     public static let shortestDwell: Double = 2
-    /// Continuous scrolling is a chain of straight moves this long, each aimed afresh, so a
-    /// dashboard that grows while its panels load is still followed to its end.
+    /// Continuous scrolling is a chain of straight moves about this long.
     public static let segment: Double = 1
+    /// A move shorter than this isn't worth animating: it jumps.
+    public static let shortestMove: Double = 0.15
 
     /// How long the top, and later the end, stands still in a turn of `turn` seconds.
     public static func hold(turn: Double) -> Double {
         min(hold, max(0, turn) / 5)
     }
 
-    /// The moves that take a stepping dashboard down what's left of it.
-    public struct Steps: Equatable, Sendable {
-        public var moves: Int
-        /// How far each move goes. More than a screen when the turn is too short for less.
-        public var stride: Double
-        /// How long it stands still before each move.
-        public var dwell: Double
-        public var moveSeconds: Double
+    /// One move of the schedule.
+    public struct Move: Equatable, Sendable {
+        /// When it starts, in seconds after the schedule was made.
+        public var start: Double
+        /// How long it takes. Zero is a jump.
+        public var seconds: Double
+        /// Where it ends, as an offset from the top.
+        public var to: Double
 
-        /// When the last move is done, counted from now.
-        public var seconds: Double { Double(moves) * (dwell + moveSeconds) }
+        public init(start: Double, seconds: Double, to: Double) {
+            self.start = start
+            self.seconds = seconds
+            self.to = to
+        }
+
+        public var end: Double { start + seconds }
     }
 
-    /// Stops of most of a screen each, as many as fit before the end has to stand still: the
-    /// time for that comes off first, then the stops share what's left evenly.
-    public static func steps(timeLeft: Double, endHold: Double, remaining: Double, viewport: Double) -> Steps {
-        let available = max(0, timeLeft - endHold)
-        let preferred = max(1, Int((remaining / max(200, viewport * 0.8)).rounded(.up)))
-        let fitting = max(1, Int(available / (shortestDwell + moveSeconds)))
-        let moves = min(preferred, fitting)
-        let each = available / Double(moves)
-        let move = max(0.2, min(moveSeconds, each))
-        return Steps(moves: moves, stride: remaining / Double(moves), dwell: max(0, each - move), moveSeconds: move)
+    /// The moves that take a dashboard from `from` down to `to` in what's left of its turn.
+    /// The time for the end to stand still comes off first, then `topHold` at the start (a
+    /// fresh turn, still at the top); the moves share what's between. Stepping makes stops of
+    /// most of a screen, as many as fit with time to read each; otherwise it's one steady
+    /// glide. With no room left for either, one short move goes straight to the end.
+    public static func schedule(
+        stepping: Bool,
+        timeLeft: Double,
+        turn: Double,
+        topHold: Double = 0,
+        from: Double,
+        to: Double,
+        viewport: Double
+    ) -> [Move] {
+        let distance = to - from
+        guard timeLeft > 0, distance > 1 else { return [] }
+        let endHold = hold(turn: turn)
+        let begin = min(max(0, topHold), max(0, timeLeft - endHold))
+        let window = timeLeft - endHold - begin
+        guard window >= 2 * shortestMove else {
+            return [Move(start: 0, seconds: clipped(moveSeconds, timeLeft: timeLeft), to: to)]
+        }
+
+        if stepping {
+            let preferred = max(1, Int((distance / max(200, viewport * 0.8)).rounded(.up)))
+            // A tenth of a stop's grace: a schedule made a moment into the turn keeps the
+            // stops a whole turn has room for.
+            let fitting = max(1, Int(window / (shortestDwell + moveSeconds) + 0.1))
+            let count = min(preferred, fitting)
+            let each = window / Double(count)
+            let move = min(moveSeconds, each)
+            return (1...count).map { index in
+                Move(
+                    start: begin + Double(index) * each - move,
+                    seconds: move,
+                    to: from + distance * Double(index) / Double(count)
+                )
+            }
+        }
+
+        let count = max(1, Int((window / segment).rounded(.up)))
+        let each = window / Double(count)
+        return (1...count).map { index in
+            Move(
+                start: begin + Double(index - 1) * each,
+                seconds: each,
+                to: from + distance * Double(index) / Double(count)
+            )
+        }
     }
 
-    /// The next straight move of a continuous scroll: how far, and in how long. With no time
-    /// left before the end has to stand still, it goes there in one move.
-    public static func glide(timeLeft: Double, endHold: Double, remaining: Double) -> (distance: Double, seconds: Double) {
-        let travel = timeLeft - endHold
-        guard travel > segment else { return (remaining, segment) }
-        return (remaining * segment / travel, segment)
+    /// A move's length when it starts with `timeLeft` in the turn: never past the turn's end,
+    /// and zero (a jump) when that leaves too little to animate.
+    public static func clipped(_ seconds: Double, timeLeft: Double) -> Double {
+        let fits = min(seconds, max(0, timeLeft))
+        return fits < shortestMove ? 0 : fits
     }
 }
 
