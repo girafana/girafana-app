@@ -7,12 +7,15 @@
 #   DERIVED_DATA   where builds go (default: build-ci/ in the checkout)
 #   SIM_NAME       the iOS simulator to test on (default: "Girafana CI"). Two runs on one simulator
 #                  kill each other, so give a second local run its own.
+#   SKIP_STOREKIT  1 skips the local StoreKit test, which hangs on GitHub's runner (ci.yml sets it)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="/opt/homebrew/bin:$PATH"
 
 DERIVED_DATA="${DERIVED_DATA:-$PWD/build-ci}"
 SIM_NAME="${SIM_NAME:-Girafana CI}"
+SKIP_STOREKIT="${SKIP_STOREKIT:-0}"
+STOREKIT_TEST=GirafanaTests/GirafanaTests/testLocalStoreKitConfigurationLoadsAndPurchases
 SIM_TYPE="com.apple.CoreSimulator.SimDeviceType.iPhone-17"
 
 step() { printf '\n==> %s\n' "$1"; }
@@ -49,10 +52,10 @@ ios_test() {
 # On a new simulator, the local StoreKit test finds no products in the first xcodebuild run,
 # and retrying inside that run doesn't help. The next run passes, so a new simulator gets a
 # throwaway run of that test first. This also does the build, so the real run doesn't redo it.
-if $new_sim; then
+if $new_sim && [ "$SKIP_STOREKIT" != 1 ]; then
   step "Warming up StoreKit on the new simulator"
   # It sometimes hangs instead of failing, so it gets 20 minutes, build included.
-  ios_test -only-testing:GirafanaTests/GirafanaTests/testLocalStoreKitConfigurationLoadsAndPurchases \
+  ios_test -only-testing:$STOREKIT_TEST \
     > /dev/null 2>&1 &
   warmup=$!
   # The watchdog checks every 5 seconds, so it never outlives the warm-up by more than that.
@@ -72,7 +75,11 @@ if $new_sim; then
 fi
 
 step "iOS: build the app with its extensions and run the unit tests"
-ios_test
+if [ "$SKIP_STOREKIT" = 1 ]; then
+  ios_test -skip-testing:$STOREKIT_TEST
+else
+  ios_test
+fi
 
 # Without signing: the Mac entitlements need a provisioning profile, and this only checks
 # that the app and its extension build.
