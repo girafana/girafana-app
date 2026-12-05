@@ -1393,7 +1393,12 @@ public struct DisplayMetrics: Sendable {
     }
 
     public var horizontalInset: CGFloat {
+        #if os(tvOS)
+        // The TV's safe area is the margin already, and what's above the panels lines up with it.
+        0
+        #else
         (isWide ? 24 : 16) * Self.platformFactor
+        #endif
     }
 
     public var gaugeDiameter: CGFloat {

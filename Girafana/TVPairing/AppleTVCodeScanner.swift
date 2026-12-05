@@ -113,6 +113,8 @@ private struct QRCodeCameraView: UIViewRepresentable {
     final class CameraView: UIView, AVCaptureMetadataOutputObjectsDelegate {
         var onCode: (@MainActor (String) -> Void)?
         private let capture = CaptureSession()
+        private var rotation: AVCaptureDevice.RotationCoordinator?
+        private var rotationObservation: NSKeyValueObservation?
 
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
 
@@ -135,11 +137,36 @@ private struct QRCodeCameraView: UIViewRepresentable {
             session.commitConfiguration()
             preview.videoGravity = .resizeAspectFill
             preview.session = session
+            followRotation(of: camera, in: preview)
             capture.start()
         }
 
         func stop() {
+            rotationObservation = nil
+            rotation = nil
             capture.stop()
+        }
+
+        /// The preview shows the sensor's picture as it comes, which is upright only on an iPhone
+        /// held upright. On an iPad, an iPhone on its side or an unfolded one, it has to be turned
+        /// to match the screen, again each time the device turns.
+        private func followRotation(of camera: AVCaptureDevice, in preview: AVCaptureVideoPreviewLayer) {
+            let rotation = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: preview)
+            self.rotation = rotation
+            rotationObservation = rotation.observe(
+                \.videoRotationAngleForHorizonLevelPreview,
+                options: [.initial, .new]
+            ) { [weak self] rotation, _ in
+                let angle = rotation.videoRotationAngleForHorizonLevelPreview
+                Task { @MainActor in self?.turnPreview(to: angle) }
+            }
+        }
+
+        private func turnPreview(to angle: CGFloat) {
+            guard let connection = (layer as? AVCaptureVideoPreviewLayer)?.connection,
+                  connection.isVideoRotationAngleSupported(angle)
+            else { return }
+            connection.videoRotationAngle = angle
         }
 
         nonisolated func metadataOutput(

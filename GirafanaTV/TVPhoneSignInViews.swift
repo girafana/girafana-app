@@ -70,6 +70,15 @@ struct TVPhoneSignInPanel: View {
                 // No code until someone here asks for one.
                 warning(message)
                 Button("New Code") { signIn?.startOver() }
+            } else if let signIn, signIn.isBusy {
+                // An iPhone has taken the code, so it's used up: no code shows until this
+                // handover signs in or ends.
+                HStack(spacing: 16) {
+                    GirafanaSpinner(size: 28)
+                    Text(signIn.status == .signingIn ? "Signing in…" : "Waiting for your iPhone…")
+                }
+                .font(.callout)
+                .foregroundStyle(signIn.status == .signingIn ? .primary : .secondary)
             } else {
                 Group {
                     if let image = signIn?.qrImage {
@@ -93,12 +102,6 @@ struct TVPhoneSignInPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 switch signIn?.status {
-                case .signingIn:
-                    HStack(spacing: 16) {
-                        GirafanaSpinner(size: 28)
-                        Text("Signing in…")
-                    }
-                    .font(.callout)
                 case .failed(let message):
                     warning(message)
                 default:

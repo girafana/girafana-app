@@ -42,7 +42,7 @@ final class TVPhoneSignIn {
     /// Connections still sending their request, a few at a time.
     private var receiving: [ObjectIdentifier: (connection: NWConnection, task: Task<Void, Never>)] = [:]
     /// The one handover a code gets.
-    private var handover: (connection: NWConnection, task: Task<Void, Never>)?
+    private var handover: (id: UUID, connection: NWConnection, task: Task<Void, Never>)?
     private var decision: (id: UUID, continuation: CheckedContinuation<Bool, Never>)?
     /// The servers' message, once it has come.
     private var arrived: Data?
@@ -213,16 +213,20 @@ final class TVPhoneSignIn {
             return
         }
         stopListening()
+        // The code is used up: it leaves the screen now, not once someone here has answered.
+        invite = nil
+        qrImage = nil
+        let id = UUID()
         let task = Task { [weak self] in
-            await self?.hand(over: handover, on: connection)
+            await self?.hand(over: handover, id: id, on: connection)
             connection.cancel()
         }
-        self.handover = (connection, task)
+        self.handover = (id, connection, task)
     }
 
     /// Runs in the handover's own task. Once `close()` has canceled it, it leaves everything as
     /// `close()` left it, even if the form has come back meanwhile.
-    private func hand(over hello: TVPairing.TVHandover, on connection: NWConnection) async {
+    private func hand(over hello: TVPairing.TVHandover, id: UUID, on connection: NWConnection) async {
         var handover = hello
         // Settle the code: this TV's nonce answers the hello, then the iPhone reveals the nonce
         // its hello committed to. Anything else, and this code is done.
@@ -255,7 +259,7 @@ final class TVPhoneSignIn {
         guard sent, let message = arrived else {
             // Canceled here, or the iPhone stopped or went away.
             await send(TVPairing.Reply(results: [], declined: true), with: handover, on: connection)
-            finish()
+            if stillOwns(id) { finish() }
             return
         }
         arrived = nil
@@ -276,7 +280,7 @@ final class TVPhoneSignIn {
             guard !isClosed, !Task.isCancelled else { return }
             guard approved else {
                 await send(TVPairing.Reply(results: [], declined: true), with: handover, on: connection)
-                finish()
+                if stillOwns(id) { finish() }
                 return
             }
             status = .signingIn
@@ -294,6 +298,13 @@ final class TVPhoneSignIn {
         } else {
             finish(failing: reply.results.compactMap(\.error).first ?? Self.fallbackMessage)
         }
+    }
+
+    /// Whether the handover `id` is still the one in charge. While it waited (for a reply to go
+    /// out, say) the form may have closed and come back, and someone may have asked for a new
+    /// code: that code's listener isn't this handover's to take down.
+    private func stillOwns(_ id: UUID) -> Bool {
+        !isClosed && !Task.isCancelled && handover?.id == id
     }
 
     /// The servers' message came for `id` (nil: the iPhone stopped, went away or took too long).

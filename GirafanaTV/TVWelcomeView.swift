@@ -104,7 +104,7 @@ struct TVWelcomeView: View {
                 try? await Task.sleep(for: .seconds(10))
             }
         }
-        .sheet(item: $formMode) { mode in
+        .fullScreenCover(item: $formMode) { mode in
             TVServerFormView(mode: mode)
         }
     }
@@ -204,6 +204,8 @@ struct TVServerFormView: View {
                 form
             }
             .navigationTitle(title)
+            .tint(.primary)
+            .background(Color.girafanaGroupedBackground.ignoresSafeArea())
         }
         .onChange(of: serverWasRemoved) { _, removed in
             // Removed on another device: there's nothing left to sign in to.
@@ -220,7 +222,7 @@ struct TVServerFormView: View {
             target = live
             startedFrom = live.map { appState.storedCredentials(for: $0.id) }
         }
-        .sheet(item: $paywallFeature) { feature in
+        .fullScreenCover(item: $paywallFeature) { feature in
             PaywallView(highlightedFeature: feature)
                 .environment(purchases)
         }
