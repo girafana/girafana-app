@@ -430,6 +430,25 @@ final class GirafanaTests: XCTestCase {
         XCTAssertEqual(sortedByRPSDesc.map { $0[3] }, ["1,240", "890", "630", "410", "95"])
     }
 
+    func testRotationPreferencesSavedBeforeScrollingStillLoad() throws {
+        // What earlier versions saved: no scroll setting.
+        let saved = Data(#"{"interval":60,"scope":"Favorites Only","keepScreenAwake":false}"#.utf8)
+        let prefs = try JSONDecoder().decode(RotationPreferences.self, from: saved)
+        XCTAssertEqual(prefs.interval, .s60)
+        XCTAssertEqual(prefs.scope, .favorites)
+        XCTAssertFalse(prefs.keepScreenAwake)
+        XCTAssertEqual(prefs.scroll, .smooth)
+
+        // A value from a newer version doesn't cost the settings this one knows.
+        let newer = Data(#"{"interval":60,"scope":"Favorites Only","keepScreenAwake":false,"scroll":"sideways"}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(RotationPreferences.self, from: newer), prefs)
+
+        var chosen = prefs
+        chosen.scroll = .steps
+        let roundTrip = try JSONDecoder().decode(RotationPreferences.self, from: JSONEncoder().encode(chosen))
+        XCTAssertEqual(roundTrip, chosen)
+    }
+
     func testLocalLayoutPreferencesPersistenceAndServerCleanup() throws {
         let suiteName = "app.girafana.tests.layout.\(UUID().uuidString)"
         defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }

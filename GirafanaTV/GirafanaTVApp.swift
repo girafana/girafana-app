@@ -76,11 +76,14 @@ struct TVRootView: View {
 #if DEBUG
 /// The tvOS Simulator can't be clicked from a script, so screenshots start from launch arguments:
 /// `-GirafanaTVDemo YES`, `-GirafanaTVWallboard YES`, `-GirafanaTVTab alerts|settings`,
-/// `-GirafanaTVSheet paywall|addServer`.
+/// `-GirafanaTVSheet paywall|addServer`, `-GirafanaTVScroll smooth|steps|off` (not saved).
 enum TVDebugLaunch {
     static var demo: Bool { UserDefaults.standard.bool(forKey: "GirafanaTVDemo") }
     static var wallboard: Bool { UserDefaults.standard.bool(forKey: "GirafanaTVWallboard") }
     static var sheet: String? { UserDefaults.standard.string(forKey: "GirafanaTVSheet") }
+    static var scroll: WallboardScroll? {
+        UserDefaults.standard.string(forKey: "GirafanaTVScroll").flatMap(WallboardScroll.init(rawValue:))
+    }
     static var tab: TVTab? {
         switch UserDefaults.standard.string(forKey: "GirafanaTVTab") {
         case "alerts": .alerts
@@ -123,6 +126,7 @@ struct TVMainView: View {
             await appState.refreshAll()
             #if DEBUG
             if let debugTab = TVDebugLaunch.tab { tab = debugTab }
+            if let scroll = TVDebugLaunch.scroll { appState.rotationPrefs.scroll = scroll }
             if TVDebugLaunch.wallboard, !appState.isWallboardMode, !appState.dashboards.isEmpty {
                 appState.startRotation()
                 appState.isWallboardMode = true

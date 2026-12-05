@@ -1199,19 +1199,54 @@ public enum RotationScope: String, CaseIterable, Identifiable, Codable, Sendable
     public var id: String { rawValue }
 }
 
+/// What a rotating wallboard on Apple TV does with a dashboard taller than the screen. Nobody
+/// holds the remote there, so without it the panels below the screen are never seen.
+public enum WallboardScroll: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// Moves down slowly the whole time the dashboard is up.
+    case smooth
+    /// Stands still to be read, then moves down most of a screen at a time.
+    case steps
+    /// Shows the top only.
+    case off
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .smooth: return "Scroll Continuously"
+        case .steps: return "Scroll in Steps"
+        case .off: return "Don’t Scroll"
+        }
+    }
+}
+
 public struct RotationPreferences: Codable, Sendable, Equatable {
     public var interval: RotationInterval
     public var scope: RotationScope
     public var keepScreenAwake: Bool
+    public var scroll: WallboardScroll
 
     public init(
         interval: RotationInterval = .s30,
         scope: RotationScope = .all,
-        keepScreenAwake: Bool = true
+        keepScreenAwake: Bool = true,
+        scroll: WallboardScroll = .smooth
     ) {
         self.interval = interval
         self.scope = scope
         self.keepScreenAwake = keepScreenAwake
+        self.scroll = scroll
+    }
+
+    /// Preferences saved before a setting existed, or by a newer version with a value this one
+    /// doesn't know, still load: what's missing or unknown takes its default.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = RotationPreferences()
+        interval = (try? values.decode(RotationInterval.self, forKey: .interval)) ?? defaults.interval
+        scope = (try? values.decode(RotationScope.self, forKey: .scope)) ?? defaults.scope
+        keepScreenAwake = (try? values.decode(Bool.self, forKey: .keepScreenAwake)) ?? defaults.keepScreenAwake
+        scroll = (try? values.decode(WallboardScroll.self, forKey: .scroll)) ?? defaults.scroll
     }
 }
 

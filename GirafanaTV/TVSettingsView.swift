@@ -104,6 +104,19 @@ struct TVSettingsView: View {
                     Text(scope.rawValue).tag(scope)
                 }
             }
+
+            Picker("Tall Dashboards", selection: Binding(
+                get: { appState.rotationPrefs.scroll },
+                set: { scroll in
+                    var prefs = appState.rotationPrefs
+                    prefs.scroll = scroll
+                    appState.updateRotationPreferences(prefs)
+                }
+            )) {
+                ForEach(WallboardScroll.allCases) { scroll in
+                    Text(scroll.label).tag(scroll)
+                }
+            }
         }
     }
 
