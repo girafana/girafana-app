@@ -2011,10 +2011,12 @@ final class GirafanaTests: XCTestCase {
         let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 20)
         let serverID = UUID()
         let initialProfile = ServerProfile(id: serverID, name: "Prod", baseURL: "https://old.example.com")
-        credStore.upsertServer(initialProfile, token: "glsa_old", makeActive: true)
+        let initialHeaders = [CustomHTTPHeader(name: "X-Proxy-Role", value: "viewer")]
+        credStore.upsertServer(initialProfile, token: "glsa_old", customHeaders: initialHeaders, makeActive: true)
 
         let state = AppState(store: credStore, cacheStore: diskStore)
         let revBefore = state.connectionRevision(for: serverID)
+        let oldHash = try! XCTUnwrap(state.resolvedConnectionHash(for: serverID))
         let oldSnapshot = CachedDashboardState(
             serverID: serverID,
             dashboardUID: "overview",
@@ -2029,30 +2031,56 @@ final class GirafanaTests: XCTestCase {
         state.cacheDashboard(oldSnapshot, expectedRevision: revBefore)
         XCTAssertNotNil(state.cachedDashboard(for: "overview", serverID: serverID))
 
-        // Change endpoint under the SAME server UUID.
-        var updatedProfile = initialProfile
+        // Saving identical credentials/headers/endpoint must NOT wipe the cache or bump revision.
+        var renamedOnly = initialProfile
+        renamedOnly.name = "Prod Renamed"
+        state.updateServerMetadata(renamedOnly, customHeaders: initialHeaders)
+        XCTAssertEqual(state.connectionRevision(for: serverID), revBefore)
+        XCTAssertNotNil(state.cachedDashboard(for: "overview", serverID: serverID))
+
+        // Changing a proxy header under the SAME server UUID invalidates cache & revision immediately.
+        let updatedHeaders = [CustomHTTPHeader(name: "X-Proxy-Role", value: "admin")]
+        state.updateServerMetadata(renamedOnly, customHeaders: updatedHeaders)
+        let revAfterHeader = state.connectionRevision(for: serverID)
+        XCTAssertGreaterThan(revAfterHeader, revBefore)
+        XCTAssertNil(state.cachedDashboard(for: "overview", serverID: serverID))
+        let loadedAfterHeader = await state.loadCachedDashboard(for: "overview", serverID: serverID)
+        XCTAssertNil(loadedAfterHeader)
+
+        // Re-cache under updated headers, then change endpoint URL.
+        state.cacheDashboard(oldSnapshot, expectedRevision: revAfterHeader)
+        XCTAssertNotNil(state.cachedDashboard(for: "overview", serverID: serverID))
+        var updatedProfile = renamedOnly
         updatedProfile.baseURL = "https://new.example.com"
         state.updateServerMetadata(updatedProfile)
 
-        let revAfter = state.connectionRevision(for: serverID)
-        XCTAssertGreaterThan(revAfter, revBefore)
+        let revAfterURL = state.connectionRevision(for: serverID)
+        XCTAssertGreaterThan(revAfterURL, revAfterHeader)
         XCTAssertNil(state.cachedDashboard(for: "overview", serverID: serverID))
 
-        // A late in-flight save from the old connection revision must be rejected.
+        // A late in-flight save from an old connection revision must be rejected.
         state.cacheDashboard(oldSnapshot, expectedRevision: revBefore)
         XCTAssertNil(state.cachedDashboard(for: "overview", serverID: serverID))
 
-        // Disk cache also rejects snapshots written under the old connection fingerprint.
-        var oldStamped = oldSnapshot
-        oldStamped.connectionFingerprint = initialProfile.connectionFingerprint
-        await diskStore.saveDashboard(oldStamped)
+        // Disk cache written under the old connection hash cannot be read under the new hash.
+        await diskStore.saveDashboard(oldSnapshot, connectionHash: oldHash)
         let loadedAfterEdit = await state.loadCachedDashboard(for: "overview", serverID: serverID)
         XCTAssertNil(loadedAfterEdit)
+
+        // Credential-only Keychain change (without profile change) invalidates cache on foreground check.
+        state.cacheDashboard(oldSnapshot, expectedRevision: revAfterURL)
+        XCTAssertNotNil(state.cachedDashboard(for: "overview", serverID: serverID))
+        credStore.saveToken("glsa_rotated_via_icloud", for: serverID)
+        await state.refreshActiveServerConnectionHashIfNeeded()
+        XCTAssertGreaterThan(state.connectionRevision(for: serverID), revAfterURL)
+        XCTAssertNil(state.cachedDashboard(for: "overview", serverID: serverID))
+        let loadedAfterRotation = await state.loadCachedDashboard(for: "overview", serverID: serverID)
+        XCTAssertNil(loadedAfterRotation)
     }
 
-    func testDashboardCacheStoreRejectsStaleWritesAfterClearAndNewerSaves() async {
+    func testDashboardCacheStoreFIFOOrderingAndCredentialHashIsolation() async {
         let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("girafana-seq-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("girafana-fifo-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let store = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 20)
@@ -2073,39 +2101,51 @@ final class GirafanaTests: XCTestCase {
             )
         }
 
-        // Write seq 2, then clear serverA at seq 3: a delayed seq 1 write must not recreate the file.
-        let saved2 = await store.saveDashboard(makeSnapshot(uid: "d1", title: "V2", serverID: serverA), sequence: 2)
-        XCTAssertTrue(saved2)
-        await store.clear(for: serverA, sequence: 3)
-        let delayed1 = await store.saveDashboard(makeSnapshot(uid: "d1", title: "Stale V1", serverID: serverA), sequence: 1)
-        XCTAssertFalse(delayed1)
-        let afterClear = await store.loadDashboard(uid: "d1", serverID: serverA)
-        XCTAssertNil(afterClear)
+        // 1. Read before clear: synchronous enqueue save -> async read -> synchronous enqueue clear -> next read nil.
+        store.enqueueSaveDashboard(makeSnapshot(uid: "d1", title: "BeforeClear", serverID: serverA), connectionHash: "h1")
+        let readBeforeClear = await store.loadDashboard(uid: "d1", serverID: serverA, connectionHash: "h1")
+        XCTAssertEqual(readBeforeClear?.document.title, "BeforeClear")
+        store.enqueueClear(for: serverA)
+        let readAfterClear = await store.loadDashboard(uid: "d1", serverID: serverA, connectionHash: "h1")
+        XCTAssertNil(readAfterClear)
 
-        // Newer write seq 5 must not be overwritten by delayed write seq 4.
-        let saved5 = await store.saveDashboard(makeSnapshot(uid: "d1", title: "V5", serverID: serverA), sequence: 5)
-        XCTAssertTrue(saved5)
-        let delayed4 = await store.saveDashboard(makeSnapshot(uid: "d1", title: "Stale V4", serverID: serverA), sequence: 4)
-        XCTAssertFalse(delayed4)
-        let loaded = await store.loadDashboard(uid: "d1", serverID: serverA)
-        XCTAssertEqual(loaded?.document.title, "V5")
+        // 2. Synchronous clear before newer save: FIFO guarantees clear does NOT delete the newer save.
+        store.enqueueSaveDashboard(makeSnapshot(uid: "d1", title: "OldV1", serverID: serverA), connectionHash: "h1")
+        store.enqueueClear(for: serverA)
+        store.enqueueSaveDashboard(makeSnapshot(uid: "d1", title: "FreshV2", serverID: serverA), connectionHash: "h1")
+        let afterClearThenSave = await store.loadDashboard(uid: "d1", serverID: serverA, connectionHash: "h1")
+        XCTAssertEqual(afterClearThenSave?.document.title, "FreshV2")
 
-        // Prune at seq 7 keeping only serverB rejects delayed seq 6 write for removed serverA.
-        await store.prune(keepingServerIDs: [serverB], sequence: 7)
-        let delayedPruned = await store.saveDashboard(makeSnapshot(uid: "d2", title: "Removed", serverID: serverA), sequence: 6)
-        XCTAssertFalse(delayedPruned)
-        let afterPrune = await store.loadDashboard(uid: "d2", serverID: serverA)
-        XCTAssertNil(afterPrune)
+        // 3. Prune before newer save: FIFO prunes old serverA files first, then preserves newer write.
+        store.enqueueSaveDashboard(makeSnapshot(uid: "d-old", title: "Pruned", serverID: serverA), connectionHash: "h1")
+        store.enqueuePrune(keepingServerIDs: [serverB])
+        store.enqueueSaveDashboard(makeSnapshot(uid: "d-new", title: "ReAdded", serverID: serverA), connectionHash: "h2")
+        let prunedOld = await store.loadDashboard(uid: "d-old", serverID: serverA, connectionHash: "h1")
+        let keptNew = await store.loadDashboard(uid: "d-new", serverID: serverA, connectionHash: "h2")
+        XCTAssertNil(prunedOld)
+        XCTAssertEqual(keptNew?.document.title, "ReAdded")
 
-        // Global clear at seq 9 rejects delayed seq 8 write for any server.
-        await store.clear(for: nil, sequence: 9)
-        let delayedGlobal = await store.saveDashboard(makeSnapshot(uid: "d3", title: "AfterSignOut", serverID: serverB), sequence: 8)
-        XCTAssertFalse(delayedGlobal)
-        let afterGlobalClear = await store.loadDashboard(uid: "d3", serverID: serverB)
-        XCTAssertNil(afterGlobalClear)
+        // 4. Global clear before newer save: clears prior files, then preserves subsequent save.
+        store.enqueueSaveDashboard(makeSnapshot(uid: "d3", title: "BeforeSignOut", serverID: serverB), connectionHash: "hb1")
+        store.enqueueClear(for: nil)
+        store.enqueueSaveDashboard(makeSnapshot(uid: "d3", title: "AfterSignIn", serverID: serverB), connectionHash: "hb2")
+        let oldAfterGlobal = await store.loadDashboard(uid: "d3", serverID: serverB, connectionHash: "hb1")
+        let newAfterGlobal = await store.loadDashboard(uid: "d3", serverID: serverB, connectionHash: "hb2")
+        XCTAssertNil(oldAfterGlobal)
+        XCTAssertEqual(newAfterGlobal?.document.title, "AfterSignIn")
+
+        // 5. Credential-hash isolation: two hashes for the same (serverID, uid) never cross-read.
+        store.enqueueSaveDashboard(makeSnapshot(uid: "shared", title: "TokenOne", serverID: serverA), connectionHash: "hash-token-1")
+        store.enqueueSaveDashboard(makeSnapshot(uid: "shared", title: "TokenTwo", serverID: serverA), connectionHash: "hash-token-2")
+        let read1 = await store.loadDashboard(uid: "shared", serverID: serverA, connectionHash: "hash-token-1")
+        let read2 = await store.loadDashboard(uid: "shared", serverID: serverA, connectionHash: "hash-token-2")
+        let read3 = await store.loadDashboard(uid: "shared", serverID: serverA, connectionHash: "hash-token-3")
+        XCTAssertEqual(read1?.document.title, "TokenOne")
+        XCTAssertEqual(read2?.document.title, "TokenTwo")
+        XCTAssertNil(read3)
     }
 
-    func testDashboardCacheStoreEncryptsAtRestAndStripsLogsAndTextboxes() async throws {
+    func testDashboardCacheStoreEncryptsAtRestStripsLogsTextboxesAndCleansCorruptedFiles() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("girafana-sec-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -2118,7 +2158,15 @@ final class GirafanaTests: XCTestCase {
             tags: nil,
             panels: nil,
             templating: TemplatingSection(list: [
-                TemplateVariable(name: "query", label: "Search", type: "textbox", query: nil, includeAll: nil, allValue: nil, current: nil),
+                TemplateVariable(
+                    name: "query",
+                    label: "Search",
+                    type: "textbox",
+                    query: nil,
+                    includeAll: nil,
+                    allValue: nil,
+                    current: VariableCurrent(text: .string("secret-textbox-default"), value: .string("secret-textbox-default"))
+                ),
                 TemplateVariable(name: "env", label: "Env", type: "custom", query: .string("prod,staging"), includeAll: true, allValue: ".+", current: nil),
             ])
         )
@@ -2138,7 +2186,7 @@ final class GirafanaTests: XCTestCase {
             documentFetchedAt: Date(timeIntervalSince1970: 1_699_999_000)
         )
 
-        let saved = await store.saveDashboard(snapshot, sequence: 1)
+        let saved = await store.saveDashboard(snapshot, connectionHash: "h-sec")
         XCTAssertTrue(saved)
 
         // Raw bytes on disk must be encrypted (no plaintext title, token, or textbox filter).
@@ -2149,20 +2197,33 @@ final class GirafanaTests: XCTestCase {
         XCTAssertFalse(rawText.contains("Sensitive Ops Dashboard"))
         XCTAssertFalse(rawText.contains("glsa_secret_log_token"))
         XCTAssertFalse(rawText.contains("secret-search-filter"))
+        XCTAssertFalse(rawText.contains("secret-textbox-default"))
 
         // Decoded snapshot retains non-log panels, custom variables, and documentFetchedAt, while
-        // stripping raw log panel payloads and textbox inputs.
-        let loaded = await store.loadDashboard(uid: "ops", serverID: serverID)
+        // stripping raw log payloads (flagging needsRevalidation) and redacting textbox values in
+        // both variableValues and document.templating.list[].current.
+        let loaded = await store.loadDashboard(uid: "ops", serverID: serverID, connectionHash: "h-sec")
         let decoded = try XCTUnwrap(loaded)
         XCTAssertNotNil(decoded.panelData[1])
         XCTAssertNil(decoded.panelData[2])
+        XCTAssertTrue(decoded.needsRevalidation)
         XCTAssertEqual(decoded.variableValues["env"], "prod")
         XCTAssertEqual(decoded.variableValues["query"], "")
+        let textboxVar = decoded.document.templating?.list?.first(where: { $0.name == "query" })
+        XCTAssertNil(textboxVar?.current)
         XCTAssertEqual(decoded.documentFetchedAt, Date(timeIntervalSince1970: 1_699_999_000))
+
+        // Bulk hydration removes undecryptable/corrupted cache files instead of leaving them behind.
+        let corruptedURL = tempDir.appendingPathComponent("dash_\(serverID.uuidString)_h-sec_corrupted00000000.cache")
+        try Data("not-valid-aes-gcm".utf8).write(to: corruptedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: corruptedURL.path))
+        let hydrated = await store.loadRecentDashboards(for: serverID, connectionHash: "h-sec", limit: 10)
+        XCTAssertEqual(hydrated.map(\.dashboardUID), ["ops"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: corruptedURL.path))
     }
 
     @MainActor
-    func testSwitchingToServerWithMissingCredentialsDoesNotExposeCache() async {
+    func testCredentialGateBlocksCatalogAndSnapshotsWhileSuspendedAndForInactiveServers() async {
         let suiteName = "app.girafana.tests.credgate.\(UUID().uuidString)"
         defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
         let tempDir = FileManager.default.temporaryDirectory
@@ -2171,26 +2232,161 @@ final class GirafanaTests: XCTestCase {
 
         let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
         let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
-        let serverA = ServerProfile(name: "Authed", baseURL: "https://a.example.com", authMethod: .bearerToken)
-        let serverB = ServerProfile(name: "NoToken", baseURL: "https://b.example.com", authMethod: .bearerToken)
-        credStore.upsertServer(serverA, token: "glsa_valid", makeActive: true)
-        credStore.upsertServer(serverB, token: nil, makeActive: false)
+        let serverA = ServerProfile(name: "ServerA", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        let serverB = ServerProfile(name: "ServerB", baseURL: "https://b.example.com", authMethod: .bearerToken)
+        let serverC = ServerProfile(name: "InactiveNoToken", baseURL: "https://c.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(serverA, token: "glsa_a", makeActive: true)
+        credStore.upsertServer(serverB, token: "glsa_b", makeActive: false)
+        credStore.upsertServer(serverC, token: nil, makeActive: false)
+
+        let hashB = ServerProfile.effectiveConnectionHash(profile: serverB, token: "glsa_b", customHeaders: [])
+        let hashC = ServerProfile.effectiveConnectionHash(profile: serverC, token: "glsa_old_c", customHeaders: [])
 
         await diskStore.saveCatalog(CachedServerCatalog(
             serverID: serverB.id,
-            dashboards: [DashboardSummary(uid: "secret", title: "Private Dashboard")],
+            dashboards: [DashboardSummary(uid: "secret-b", title: "Private B")],
             datasources: [],
             updatedAt: Date(),
-            connectionFingerprint: serverB.connectionFingerprint
-        ))
+            connectionHash: hashB
+        ), connectionHash: hashB)
+        let snapB = CachedDashboardState(
+            serverID: serverB.id,
+            dashboardUID: "secret-b",
+            document: DashboardDocument(uid: "secret-b", title: "Private B", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .stat([StatItem(id: "x", label: "Val", formattedValue: "42", rawValue: 42, color: .green)])],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 12,
+            updatedAt: Date(),
+            connectionHash: hashB
+        )
+        await diskStore.saveDashboard(snapB, connectionHash: hashB)
+        let snapC = CachedDashboardState(
+            serverID: serverC.id,
+            dashboardUID: "secret-c",
+            document: DashboardDocument(uid: "secret-c", title: "Private C", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date(),
+            connectionHash: hashC
+        )
+        await diskStore.saveDashboard(snapC, connectionHash: hashC)
 
-        let state = AppState(store: credStore, cacheStore: diskStore)
-        XCTAssertTrue(state.hasToken)
+        // Controlled verifier: pauses on the second verification of serverB.
+        let gate = AlertTestGate<VerifiedServerCredentials>()
+        final class AtomicBoolBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set(_ newValue: Bool) { lock.withLock { value = newValue } }
+            func get() -> Bool { lock.withLock { value } }
+        }
+        let pauseOnNextB = AtomicBoolBox()
+        let state = AppState(store: credStore, cacheStore: diskStore) { profile, store in
+            if profile.id == serverB.id, pauseOnNextB.get() {
+                return await gate.pause()
+            }
+            return await AppState.defaultCredentialVerifier(for: profile, store: store)
+        }
 
+        // 1. Explicit cache read for an inactive server without credentials must fail the gate.
+        XCTAssertNil(state.cachedDashboard(for: "secret-c", serverID: serverC.id))
+        let inactiveRead = await state.loadCachedDashboard(for: "secret-c", serverID: serverC.id)
+        XCTAssertNil(inactiveRead)
+
+        // 2. Visit serverB once while valid so serverB is previously verified and its snapshot is in RAM.
         await state.switchServer(to: serverB.id)
+        let loadedOnce = await state.loadCachedDashboard(for: "secret-b", serverID: serverB.id)
+        XCTAssertEqual(loadedOnce?.document.title, "Private B")
+        XCTAssertNotNil(state.cachedDashboard(for: "secret-b", serverID: serverB.id))
+
+        // Switch back to serverA, then re-switch to serverB with credential verification suspended.
+        await state.switchServer(to: serverA.id)
+        pauseOnNextB.set(true)
+
+        let switchTask = Task {
+            await state.switchServer(to: serverB.id)
+        }
+        await gate.waitUntilPaused()
+
+        // While verification is suspended, neither the cached catalog nor cached snapshots may leak.
+        XCTAssertEqual(state.activeServerID, serverB.id)
+        XCTAssertTrue(state.dashboards.isEmpty)
+        XCTAssertNil(state.cachedDashboard(for: "secret-b", serverID: serverB.id))
+        let diskWhileSuspended = await state.loadCachedDashboard(for: "secret-b", serverID: serverB.id)
+        XCTAssertNil(diskWhileSuspended)
+
+        // Complete verification with missing/revoked credentials: cache remains locked out.
+        gate.resume(returning: VerifiedServerCredentials(hasCredentials: false, connectionHash: nil))
+        await switchTask.value
         XCTAssertFalse(state.hasToken)
         XCTAssertTrue(state.dashboards.isEmpty)
-        XCTAssertNil(state.cachedDashboard(for: "secret", serverID: serverB.id))
+        XCTAssertNil(state.cachedDashboard(for: "secret-b", serverID: serverB.id))
+        let diskAfterRevoke = await state.loadCachedDashboard(for: "secret-b", serverID: serverB.id)
+        XCTAssertNil(diskAfterRevoke)
+    }
+
+    func testDashboardRefreshMergeIgnoresStaticPanelsAndRejectsMismatchedInputs() {
+        let staticPanel = GrafanaPanel(
+            id: 1, title: "Docs", description: nil, type: "text",
+            datasource: nil, targets: nil, fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let queryPanelA = GrafanaPanel(
+            id: 2, title: "CPU", description: nil, type: "stat",
+            datasource: DatasourceRef(type: "prometheus", uid: "prom"),
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "up", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: false)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let queryPanelB = GrafanaPanel(
+            id: 3, title: "Mem", description: nil, type: "stat",
+            datasource: DatasourceRef(type: "prometheus", uid: "prom"),
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "mem", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: false)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let queryable = DashboardRefreshMerge.queryablePanelIDs(in: [staticPanel, queryPanelA, queryPanelB])
+        XCTAssertEqual(queryable, [2, 3])
+
+        let cachedCPU = PanelRenderData.stat([StatItem(id: "a", label: "CPU", formattedValue: "50%", rawValue: 50, color: .green)])
+        let cachedMem = PanelRenderData.stat([StatItem(id: "b", label: "Mem", formattedValue: "60%", rawValue: 60, color: .green)])
+        let freshCPU = PanelRenderData.stat([StatItem(id: "a", label: "CPU", formattedValue: "75%", rawValue: 75, color: .yellow)])
+        let existing: [Int: PanelRenderData] = [1: .empty, 2: cachedCPU, 3: cachedMem]
+
+        // All real queries fail while static panel returns .empty -> must NOT commit.
+        let allRealFailed = DashboardRefreshMerge.merge(
+            existing: existing,
+            incoming: [1: .empty, 2: .error("502"), 3: .error("502")],
+            queryableIDs: queryable,
+            inputsChanged: false
+        )
+        XCTAssertTrue(allRealFailed.failed)
+        XCTAssertFalse(allRealFailed.shouldCommit)
+        XCTAssertEqual(allRealFailed.merged, existing)
+
+        // Partial success with changed document/variables -> must NOT mix into existing snapshot.
+        let mismatched = DashboardRefreshMerge.merge(
+            existing: existing,
+            incoming: [1: .empty, 2: freshCPU, 3: .error("timeout")],
+            queryableIDs: queryable,
+            inputsChanged: true
+        )
+        XCTAssertTrue(mismatched.failed)
+        XCTAssertFalse(mismatched.shouldCommit)
+        XCTAssertEqual(mismatched.merged, existing)
+
+        // Partial success with matching inputs -> merges fresh CPU, keeps cached Mem, flags failed.
+        let partial = DashboardRefreshMerge.merge(
+            existing: existing,
+            incoming: [1: .empty, 2: freshCPU, 3: .error("timeout")],
+            queryableIDs: queryable,
+            inputsChanged: false
+        )
+        XCTAssertTrue(partial.failed)
+        XCTAssertTrue(partial.shouldCommit)
+        XCTAssertEqual(partial.merged[2], freshCPU)
+        XCTAssertEqual(partial.merged[3], cachedMem)
     }
 
     @MainActor

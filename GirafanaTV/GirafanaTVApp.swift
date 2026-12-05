@@ -21,6 +21,7 @@ struct GirafanaTVApp: App {
                     guard phase == .active else { return }
                     Task {
                         await appState.syncICloudNow()
+                        await appState.refreshActiveServerConnectionHashIfNeeded()
                         if appState.isConfigured {
                             await appState.refreshAlerts(announceNew: false, force: false)
                         }

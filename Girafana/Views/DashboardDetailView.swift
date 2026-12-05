@@ -26,6 +26,7 @@ struct DashboardDetailView: View {
     @State private var lastUpdatedAt: Date?
     @State private var documentFetchedAt: Date?
     @State private var committedSnapshot: CachedDashboardState?
+    @State private var stagedVariableOptions: (document: DashboardDocument, options: [String: [String]])?
     @State private var errorMessage: String?
     @State private var selectedLog: LogEntry?
     @State private var selectedTableRow: InspectedTableRow?
@@ -500,9 +501,15 @@ struct DashboardDetailView: View {
         .onChange(of: appState.refreshNonce) { _, _ in
             // An automatic refresh (the wallboard's timer, rotating through one dashboard) skips
             // while a load is still running or when a connection change is already triggering a
-            // full document reload via `.task(id: loadTaskID)`.
+            // full document reload via `.task(id: loadTaskID)`. If the dashboard document itself
+            // is past its TTL, run a full reload so schema edits are picked up on wallboards too.
             guard isActive, !isLoading, isStateAligned else { return }
-            triggerQueryAll()
+            let docAge = (documentFetchedAt ?? lastUpdatedAt).map { Date().timeIntervalSince($0) } ?? .infinity
+            if document == nil || docAge >= Self.documentRefreshInterval {
+                Task { await runLoad(forceRefetch: false) }
+            } else {
+                triggerQueryAll()
+            }
         }
         .onDisappear {
             cancelInFlightTasks()
@@ -904,8 +911,9 @@ struct DashboardDetailView: View {
         if switchingDashboard {
             selectedLog = nil
             selectedTableRow = nil
+            stagedVariableOptions = nil
             backgroundRefreshFailed = false
-            // L1 synchronous RAM hit (0 ms); otherwise try L2 encrypted disk cache before network.
+            // L1 synchronous RAM hit (0 ms); otherwise try L2 FIFO encrypted disk cache before network.
             let cached: CachedDashboardState?
             if let ramHit = appState.cachedDashboard(for: targetUID, serverID: currentServerID) {
                 cached = ramHit
@@ -929,6 +937,7 @@ struct DashboardDetailView: View {
                 let docAge = now.timeIntervalSince(cached.documentFetchedAt)
                 if !forceRefetch,
                    !appState.isRotating,
+                   !cached.needsRevalidation,
                    cached.timeRange == savedTimeRange,
                    panelAge < Self.cacheFreshnessInterval,
                    docAge < Self.documentRefreshInterval
@@ -967,6 +976,7 @@ struct DashboardDetailView: View {
                     preserveUserVariables = true
                 }
             } else if !appState.isRotating,
+                      committedSnapshot?.needsRevalidation != true,
                       let updatedAt = lastUpdatedAt,
                       now.timeIntervalSince(updatedAt) < Self.cacheFreshnessInterval,
                       docAge < Self.documentRefreshInterval
@@ -1088,10 +1098,12 @@ struct DashboardDetailView: View {
                             guard loadGeneration == gen,
                                   currentConnectionRevision == expectedRevision
                             else { return }
-                            if dynamicVariableOptions != finalOptions {
-                                dynamicVariableOptions = finalOptions
-                                // Patch only the last committed snapshot if it matches the fetched
-                                // document; otherwise queryAll will commit everything together.
+                            if document == targetDoc {
+                                // The document is already visible on screen: update dropdown options
+                                // and patch the committed snapshot if it matches this document.
+                                if dynamicVariableOptions != finalOptions {
+                                    dynamicVariableOptions = finalOptions
+                                }
                                 if var committed = committedSnapshot,
                                    committed.serverID == currentServerID,
                                    committed.dashboardUID == targetUID,
@@ -1101,6 +1113,10 @@ struct DashboardDetailView: View {
                                     committedSnapshot = committed
                                     appState.cacheDashboard(committed, expectedRevision: expectedRevision)
                                 }
+                            } else {
+                                // Stage options with the pending document so visible state isn't
+                                // updated before the new document and panel data commit together.
+                                stagedVariableOptions = (document: targetDoc, options: finalOptions)
                             }
                         }
                     }
@@ -1141,7 +1157,8 @@ struct DashboardDetailView: View {
         loadDurationMs: Int?,
         updatedAt: Date,
         documentFetchedAt: Date,
-        expectedRevision: Int
+        expectedRevision: Int,
+        needsRevalidation: Bool = false
     ) {
         guard isStateAligned, currentConnectionRevision == expectedRevision else { return }
         let snapshot = CachedDashboardState(
@@ -1155,7 +1172,8 @@ struct DashboardDetailView: View {
             loadDurationMs: loadDurationMs,
             updatedAt: updatedAt,
             documentFetchedAt: documentFetchedAt,
-            connectionFingerprint: appState.connectionFingerprint(for: effectiveServerID)
+            connectionHash: appState.resolvedConnectionHash(for: effectiveServerID),
+            needsRevalidation: needsRevalidation
         )
         committedSnapshot = snapshot
         appState.cacheDashboard(snapshot, expectedRevision: expectedRevision)
@@ -1271,52 +1289,42 @@ struct DashboardDetailView: View {
             else { return }
 
             let durationMs = Int(Date().timeIntervalSince(started) * 1000)
+            let queryableIDs = DashboardRefreshMerge.queryablePanelIDs(in: panels)
 
             if hasVisibleCache {
-                // Merge per-panel results so transient query errors never overwrite good cached
-                // values or advance the freshness timestamp.
-                var merged = panelData
-                var succeededCount = 0
-                var failedCount = 0
-                var firstError: String?
+                let inputsChanged = (pendingDocument != nil && pendingDocument != document)
+                    || (pendingVariables != nil && pendingVariables != variableValues)
+                    || (committedSnapshot != nil && committedSnapshot?.timeRange != selectedTimeRange)
+                let outcome = DashboardRefreshMerge.merge(
+                    existing: panelData,
+                    incoming: results,
+                    queryableIDs: queryableIDs,
+                    inputsChanged: inputsChanged
+                )
 
-                for (panelID, newData) in results {
-                    if case .error(let msg) = newData {
-                        failedCount += 1
-                        if firstError == nil { firstError = msg }
-                        if let existing = panelData[panelID], case .error = existing {
-                            merged[panelID] = newData
-                        } else if panelData[panelID] == nil {
-                            merged[panelID] = newData
-                        }
-                    } else {
-                        succeededCount += 1
-                        merged[panelID] = newData
-                    }
-                }
-
-                if failedCount > 0 {
-                    // Partial or full failure: keep cached values for failed panels, apply
-                    // successful updates, flag as Stale, and do NOT advance `lastUpdatedAt`.
-                    if succeededCount > 0, panelData != merged {
-                        panelData = merged
+                if outcome.failed {
+                    // Partial or full failure: keep cached values for failed panels, never rewrite
+                    // if all real queries failed or if the document/variables changed, and flag Stale.
+                    if outcome.shouldCommit, panelData != outcome.merged {
+                        panelData = outcome.merged
                         if let doc = document, let previousUpdatedAt = lastUpdatedAt {
                             commitSnapshot(
                                 document: doc,
-                                panelData: merged,
+                                panelData: outcome.merged,
                                 variableValues: variableValues,
                                 timeRange: timeRange,
                                 loadDurationMs: loadDurationMs,
                                 updatedAt: previousUpdatedAt,
                                 documentFetchedAt: documentFetchedAt ?? previousUpdatedAt,
-                                expectedRevision: expectedRevision
+                                expectedRevision: expectedRevision,
+                                needsRevalidation: committedSnapshot?.needsRevalidation ?? false
                             )
                         }
                     }
                     backgroundRefreshFailed = true
-                    errorMessage = firstError
+                    errorMessage = outcome.firstError
                 } else {
-                    // Full success: atomically commit document, variables, panels, and timestamp.
+                    // Full success: atomically commit document, variables, staged options, panels, and timestamp.
                     let now = Date()
                     if let pendingDocument, document != pendingDocument {
                         document = pendingDocument
@@ -1327,8 +1335,12 @@ struct DashboardDetailView: View {
                     if let pendingDocumentFetchedAt {
                         documentFetchedAt = pendingDocumentFetchedAt
                     }
-                    if panelData != results {
-                        panelData = results
+                    if let staged = stagedVariableOptions, staged.document == document {
+                        dynamicVariableOptions = staged.options
+                        stagedVariableOptions = nil
+                    }
+                    if panelData != outcome.merged {
+                        panelData = outcome.merged
                     }
                     loadDurationMs = durationMs
                     lastUpdatedAt = now
@@ -1337,7 +1349,7 @@ struct DashboardDetailView: View {
                     if let doc = document {
                         commitSnapshot(
                             document: doc,
-                            panelData: results,
+                            panelData: outcome.merged,
                             variableValues: variableValues,
                             timeRange: timeRange,
                             loadDurationMs: durationMs,
@@ -1353,17 +1365,18 @@ struct DashboardDetailView: View {
                     panelData = results
                 }
                 loadDurationMs = durationMs
-                let anyNonError = results.values.contains { value in
+                let queryableResults = queryableIDs.compactMap { results[$0] }
+                let anyRealSuccess = queryableIDs.isEmpty || queryableResults.contains { value in
                     if case .error = value { return false }
                     return true
                 }
-                let firstError: String? = results.values.compactMap { value in
+                let firstError: String? = queryableResults.compactMap { value in
                     if case .error(let msg) = value { return msg }
                     return nil
                 }.first
 
-                if !results.isEmpty && !anyNonError {
-                    // All panels errored on a cold load: show the errors without poisoning the cache.
+                if !queryableIDs.isEmpty && !anyRealSuccess {
+                    // All real queries errored on a cold load: show the errors without poisoning the cache.
                     backgroundRefreshFailed = true
                     errorMessage = firstError
                 } else {
@@ -1394,6 +1407,88 @@ struct DashboardDetailView: View {
             }
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+/// Pure merge logic for stale-while-revalidate dashboard refreshes. Tracks real queryable panels
+/// separately from queryless static panels so static `.empty` panels never mask a total query
+/// failure, and refuses to mix partial results across changed document/variable inputs.
+struct DashboardRefreshMergeResult {
+    let merged: [Int: PanelRenderData]
+    let failed: Bool
+    let shouldCommit: Bool
+    let firstError: String?
+}
+
+enum DashboardRefreshMerge {
+    static func queryablePanelIDs(in panels: [GrafanaPanel]) -> Set<Int> {
+        var ids = Set<Int>()
+        for panel in panels where panel.type != "row" {
+            guard let targets = panel.targets else { continue }
+            let hasRealQuery = targets.contains { target in
+                guard target.hide != true else { return false }
+                guard (target.datasource ?? panel.datasource)?.uid != nil else { return false }
+                return target.rawSql != nil || target.expr != nil
+            }
+            if hasRealQuery {
+                ids.insert(panel.id)
+            }
+        }
+        return ids
+    }
+
+    static func merge(
+        existing: [Int: PanelRenderData],
+        incoming: [Int: PanelRenderData],
+        queryableIDs: Set<Int>,
+        inputsChanged: Bool
+    ) -> DashboardRefreshMergeResult {
+        var merged = existing
+        var realSucceeded = 0
+        var realFailed = 0
+        var firstError: String?
+
+        for (panelID, newData) in incoming {
+            let isQueryable = queryableIDs.contains(panelID)
+            if case .error(let msg) = newData {
+                if isQueryable { realFailed += 1 }
+                if firstError == nil { firstError = msg }
+                if let prior = existing[panelID], case .error = prior {
+                    merged[panelID] = newData
+                } else if existing[panelID] == nil {
+                    merged[panelID] = newData
+                }
+            } else {
+                if isQueryable { realSucceeded += 1 }
+                merged[panelID] = newData
+            }
+        }
+
+        if realFailed > 0 {
+            // Never mix partial results into a different document/variable set, and never rewrite
+            // the cache when every real query failed (even if static queryless panels returned .empty).
+            if inputsChanged || realSucceeded == 0 {
+                return DashboardRefreshMergeResult(
+                    merged: existing,
+                    failed: true,
+                    shouldCommit: false,
+                    firstError: firstError
+                )
+            }
+            return DashboardRefreshMergeResult(
+                merged: merged,
+                failed: true,
+                shouldCommit: true,
+                firstError: firstError
+            )
+        }
+
+        return DashboardRefreshMergeResult(
+            merged: incoming,
+            failed: false,
+            shouldCommit: true,
+            firstError: nil
+        )
     }
 }
 

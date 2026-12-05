@@ -17,6 +17,11 @@ struct PaywallRequest: Identifiable, Sendable {
     let feature: ProFeature?
 }
 
+struct VerifiedServerCredentials: Sendable, Equatable {
+    let hasCredentials: Bool
+    let connectionHash: String?
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -105,18 +110,18 @@ final class AppState {
     private(set) var serverConnectionRevisions: [UUID: Int] = [:]
     private(set) var globalConnectionRevision: Int = 0
     @ObservationIgnored private var connectionRevisionCounter: Int = 0
-    @ObservationIgnored private var cacheSequence: UInt64 = 0
     @ObservationIgnored private var dashboardCache: [String: CachedDashboardState] = [:]
     @ObservationIgnored private var dashboardCacheOrder: [String] = []
     @ObservationIgnored private var serverCatalogCache: [UUID: CachedServerCatalog] = [:]
     @ObservationIgnored private var liveCatalogRevisionByServer: [UUID: Int] = [:]
-    @ObservationIgnored private var verifiedCredentialServerIDs: Set<UUID> = []
+    @ObservationIgnored private var verifiedConnectionHashByServer: [UUID: String] = [:]
     @ObservationIgnored private var cacheHydrationTask: Task<Void, Never>?
     private static let maxCachedDashboards = 10
 
     private let store: CredentialStore
     private let syncEngine = CloudSyncEngine.shared
     private let cacheStore: DashboardCacheStore
+    private let credentialVerifier: @Sendable (ServerProfile, CredentialStore) async -> VerifiedServerCredentials
 
     var activeServer: ServerProfile? {
         if let activeServerID, let match = servers.first(where: { $0.id == activeServerID }) {
@@ -260,26 +265,66 @@ final class AppState {
         return min(1, max(0, elapsed / total))
     }
 
-    init(store: CredentialStore = .shared, cacheStore: DashboardCacheStore = .shared) {
+    nonisolated static func defaultCredentialVerifier(
+        for profile: ServerProfile,
+        store: CredentialStore
+    ) async -> VerifiedServerCredentials {
+        await Task.detached(priority: .userInitiated) {
+            if profile.isDemo {
+                return VerifiedServerCredentials(hasCredentials: true, connectionHash: "demo")
+            }
+            guard store.hasCredentials(for: profile) else {
+                return VerifiedServerCredentials(hasCredentials: false, connectionHash: nil)
+            }
+            let token = profile.authMethod == .anonymous ? nil : store.loadToken(for: profile.id)
+            let headers = store.loadCustomHeaders(for: profile.id)
+            let hash = ServerProfile.effectiveConnectionHash(
+                profile: profile,
+                token: token,
+                customHeaders: headers
+            )
+            return VerifiedServerCredentials(hasCredentials: true, connectionHash: hash)
+        }.value
+    }
+
+    init(
+        store: CredentialStore = .shared,
+        cacheStore: DashboardCacheStore = .shared,
+        credentialVerifier: (@Sendable (ServerProfile, CredentialStore) async -> VerifiedServerCredentials)? = nil
+    ) {
         self.store = store
         self.cacheStore = cacheStore
+        self.credentialVerifier = credentialVerifier ?? AppState.defaultCredentialVerifier
         reloadFromStore()
         if let active = activeServer, !active.isDemo, hasToken {
             scheduleCacheHydration(for: active.id)
         }
     }
 
+    private func computeEffectiveConnectionHashSync(for profile: ServerProfile) -> String? {
+        if profile.isDemo { return "demo" }
+        guard store.hasCredentials(for: profile) else { return nil }
+        let token = profile.authMethod == .anonymous ? nil : store.loadToken(for: profile.id)
+        let headers = store.loadCustomHeaders(for: profile.id)
+        return ServerProfile.effectiveConnectionHash(
+            profile: profile,
+            token: token,
+            customHeaders: headers
+        )
+    }
+
     func reloadFromStore() {
         servers = store.loadServers()
         activeServerID = store.loadActiveServerID()
         let validIDs = Set(servers.map(\.id))
-        verifiedCredentialServerIDs = verifiedCredentialServerIDs.intersection(validIDs)
+        verifiedConnectionHashByServer = verifiedConnectionHashByServer.filter { validIDs.contains($0.key) }
         if let active = activeServer {
-            hasToken = store.hasCredentials(for: active)
-            if hasToken {
-                verifiedCredentialServerIDs.insert(active.id)
+            if let hash = computeEffectiveConnectionHashSync(for: active) {
+                hasToken = true
+                verifiedConnectionHashByServer[active.id] = hash
             } else {
-                verifiedCredentialServerIDs.remove(active.id)
+                hasToken = false
+                verifiedConnectionHashByServer.removeValue(forKey: active.id)
             }
             favorites = store.loadFavorites(for: active.id)
         } else {
@@ -345,7 +390,10 @@ final class AppState {
                 guard let self, self.isLookingInICloud else { return }
                 await self.syncICloudNow()
                 // Tokens come through iCloud Keychain, which can arrive after the server list.
-                if !self.hasToken, let active = self.activeServer, self.store.hasCredentials(for: active) {
+                if !self.hasToken, let active = self.activeServer,
+                   let hash = self.computeEffectiveConnectionHashSync(for: active)
+                {
+                    self.verifiedConnectionHashByServer[active.id] = hash
                     self.hasToken = true
                 }
                 if self.isConfigured { break }
@@ -402,6 +450,48 @@ final class AppState {
         await task.value
     }
 
+    /// Re-checks the active server's Keychain token and custom proxy headers off `@MainActor`.
+    /// Catches credential-only changes arriving through iCloud Keychain (which do not fire
+    /// `NSUbiquitousKeyValueStore` profile changes) so stale caches are invalidated immediately.
+    func refreshActiveServerConnectionHashIfNeeded() async {
+        guard let active = activeServer, !active.isDemo else { return }
+        let targetID = active.id
+        let previousHash = verifiedConnectionHashByServer[targetID]
+        let hadToken = hasToken
+
+        let verified = await credentialVerifier(active, store)
+        guard activeServerID == targetID,
+              servers.contains(where: { $0.id == targetID })
+        else { return }
+
+        if verified.hasCredentials, let newHash = verified.connectionHash {
+            if !hadToken || previousHash != newHash {
+                if previousHash != nil {
+                    clearDashboardCache(for: targetID)
+                } else {
+                    bumpConnectionRevision(for: targetID)
+                }
+                verifiedConnectionHashByServer[targetID] = newHash
+                hasToken = true
+                hasLiveDashboards = false
+                dashboards = []
+                datasources = []
+                dashboardsUpdatedAt = nil
+                refreshNonce += 1
+                await refreshAll()
+            }
+        } else if hadToken || previousHash != nil {
+            verifiedConnectionHashByServer.removeValue(forKey: targetID)
+            hasToken = false
+            clearDashboardCache(for: targetID)
+            hasLiveDashboards = false
+            dashboards = []
+            datasources = []
+            dashboardsUpdatedAt = nil
+            refreshNonce += 1
+        }
+    }
+
     private func runICloudSync() async {
         isSyncingICloud = true
         defer { isSyncingICloud = false }
@@ -415,12 +505,15 @@ final class AppState {
 
         if result.didChangeLocalState {
             applyICloudSyncResult(previousActiveID: previousActiveID)
+        } else {
+            await refreshActiveServerConnectionHashIfNeeded()
         }
     }
 
     private func applyICloudSyncResult(previousActiveID: UUID?) {
         let wasConfigured = isConfigured
-        let previousFingerprints = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0.connectionFingerprint) })
+        let previousHashes = verifiedConnectionHashByServer
+        let previousProfilesByID = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
         reloadFromStore()
         let validServerIDs = Set(servers.map(\.id))
         alertsByServer = alertsByServer.filter { validServerIDs.contains($0.key) }
@@ -428,13 +521,35 @@ final class AppState {
         lastAlertsRefreshByServer = lastAlertsRefreshByServer.filter { validServerIDs.contains($0.key) }
         pruneDashboardCache(keepingServerIDs: validServerIDs)
 
-        // Any surviving server whose endpoint, auth method, username, or TLS setting changed
-        // through iCloud gets a fresh connection revision and cache invalidation.
+        // Any surviving server whose endpoint, auth method, username, TLS setting, token, or
+        // custom proxy headers changed through iCloud gets a fresh connection revision and cache
+        // invalidation.
         var activeConnectionChanged = false
         for server in servers {
-            if let oldFP = previousFingerprints[server.id], oldFP != server.connectionFingerprint {
+            let newHash = computeEffectiveConnectionHashSync(for: server)
+            if let oldHash = previousHashes[server.id] {
+                if oldHash != newHash {
+                    clearDashboardCache(for: server.id)
+                    if server.id == activeServerID {
+                        activeConnectionChanged = true
+                    }
+                }
+                if server.id == activeServerID {
+                    if let newHash {
+                        verifiedConnectionHashByServer[server.id] = newHash
+                    } else {
+                        verifiedConnectionHashByServer.removeValue(forKey: server.id)
+                    }
+                } else {
+                    verifiedConnectionHashByServer.removeValue(forKey: server.id)
+                }
+            } else if let oldProfile = previousProfilesByID[server.id],
+                      (oldProfile.normalizedBaseURL != server.normalizedBaseURL
+                          || oldProfile.authMethod != server.authMethod
+                          || oldProfile.username != server.username
+                          || oldProfile.allowInvalidTLS != server.allowInvalidTLS)
+            {
                 clearDashboardCache(for: server.id)
-                verifiedCredentialServerIDs.remove(server.id)
                 if server.id == activeServerID {
                     activeConnectionChanged = true
                 }
@@ -462,8 +577,9 @@ final class AppState {
                     alertsSnapshot = activeServerID.flatMap { alertsByServer[$0] } ?? AlertsSnapshot(activeAlerts: [], rules: [])
                     if let sid = activeServerID {
                         if !activeConnectionChanged,
+                           let expectedHash = resolvedConnectionHash(for: sid),
                            let cached = serverCatalogCache[sid],
-                           cached.connectionFingerprint == connectionFingerprint(for: sid)
+                           cached.connectionHash == expectedHash
                         {
                             dashboards = cached.dashboards
                             datasources = cached.datasources
@@ -517,7 +633,7 @@ final class AppState {
         LocalLayoutPreferences.makeDashboardKey(serverID: serverID ?? activeServerID, dashboardUID: dashboardUID)
     }
 
-    // MARK: - Two-Tier Dashboard & Catalog Cache (L1 RAM + L2 Background Encrypted Disk)
+    // MARK: - Two-Tier Dashboard & Catalog Cache (L1 RAM + L2 FIFO Encrypted Disk)
 
     func connectionRevision(for serverID: UUID?) -> Int {
         let targetID = serverID ?? activeServerID
@@ -525,15 +641,22 @@ final class AppState {
         return max(globalConnectionRevision, serverRev)
     }
 
-    func connectionFingerprint(for serverID: UUID?) -> String? {
+    /// Returns the verified effective connection hash for `serverID`, or `nil` if the server is a
+    /// known non-demo server whose credentials have not passed verification (for example, mid-switch
+    /// or missing Keychain token). Unbound synthetic IDs (not in `servers`) use `"default"`.
+    func resolvedConnectionHash(for serverID: UUID?) -> String? {
         let targetID = serverID ?? activeServerID
-        guard let targetID else { return nil }
-        return servers.first(where: { $0.id == targetID })?.connectionFingerprint
+        guard let targetID else { return "default" }
+        if let profile = servers.first(where: { $0.id == targetID }) {
+            if profile.isDemo { return "demo" }
+            return verifiedConnectionHashByServer[targetID]
+        }
+        return "default"
     }
 
-    private func nextCacheSequence() -> UInt64 {
-        cacheSequence &+= 1
-        return cacheSequence
+    private func dashboardCacheKey(for dashboardUID: String, serverID: UUID?, connectionHash: String) -> String {
+        let serverToken = serverID?.uuidString ?? "default"
+        return "\(serverToken):\(connectionHash):\(dashboardUID)"
     }
 
     private func bumpConnectionRevision(for serverID: UUID?) {
@@ -546,60 +669,75 @@ final class AppState {
         }
     }
 
-    private func canUseCacheForServer(_ serverID: UUID?) -> Bool {
-        guard let serverID else { return true }
-        if serverID == activeServerID, let active = activeServer, !active.isDemo, !hasToken {
-            return false
-        }
-        return true
-    }
-
     func cachedDashboard(for dashboardUID: String, serverID: UUID? = nil) -> CachedDashboardState? {
         let targetServerID = serverID ?? activeServerID
-        guard canUseCacheForServer(targetServerID) else { return nil }
-        let key = dashboardLayoutKey(for: dashboardUID, serverID: targetServerID)
-        guard let hit = dashboardCache[key] else { return nil }
-        if let expected = connectionFingerprint(for: targetServerID),
-           let stored = hit.connectionFingerprint,
-           stored != expected
-        {
-            return nil
-        }
-        return hit
+        guard let connHash = resolvedConnectionHash(for: targetServerID) else { return nil }
+        let key = dashboardCacheKey(for: dashboardUID, serverID: targetServerID, connectionHash: connHash)
+        return dashboardCache[key]
     }
 
-    /// Reads a cached dashboard snapshot from L1 RAM first, falling back to L2 disk off `@MainActor`.
-    /// Checks the connection revision again after awaiting so a disk read that completes across an
-    /// invalidation, server edit, or sign-out can never repopulate RAM.
+    /// Reads a cached dashboard snapshot from L1 RAM first, falling back to L2 FIFO disk off
+    /// `@MainActor`. For inactive non-demo servers, always verifies credentials before accessing RAM
+    /// or disk. Checks connection revision and effective hash again after awaiting so a disk read
+    /// completing across an invalidation, credential change, or sign-out can never repopulate RAM.
     func loadCachedDashboard(for dashboardUID: String, serverID: UUID? = nil) async -> CachedDashboardState? {
         let targetServerID = serverID ?? activeServerID
-        guard canUseCacheForServer(targetServerID) else { return nil }
-        if let hit = cachedDashboard(for: dashboardUID, serverID: targetServerID) {
+        let revisionBefore = connectionRevision(for: targetServerID)
+        let connHash: String
+
+        if let targetServerID,
+           targetServerID != activeServerID,
+           let profile = servers.first(where: { $0.id == targetServerID }),
+           !profile.isDemo
+        {
+            let previousHash = verifiedConnectionHashByServer[targetServerID]
+            let verified = await credentialVerifier(profile, store)
+            guard connectionRevision(for: targetServerID) == revisionBefore,
+                  servers.contains(where: { $0.id == targetServerID })
+            else {
+                return nil
+            }
+            guard verified.hasCredentials, let verifiedHash = verified.connectionHash else {
+                verifiedConnectionHashByServer.removeValue(forKey: targetServerID)
+                if previousHash != nil {
+                    clearDashboardCache(for: targetServerID)
+                }
+                return nil
+            }
+            if let previousHash, previousHash != verifiedHash {
+                clearDashboardCache(for: targetServerID)
+                verifiedConnectionHashByServer[targetServerID] = verifiedHash
+                return nil
+            }
+            verifiedConnectionHashByServer[targetServerID] = verifiedHash
+            connHash = verifiedHash
+        } else if let existingHash = resolvedConnectionHash(for: targetServerID) {
+            connHash = existingHash
+        } else {
+            return nil
+        }
+
+        let ramKey = dashboardCacheKey(for: dashboardUID, serverID: targetServerID, connectionHash: connHash)
+        if let hit = dashboardCache[ramKey] {
             return hit
         }
         guard targetServerID != ServerProfile.demoServerID else { return nil }
-        let revisionBefore = connectionRevision(for: targetServerID)
-        let expectedFingerprint = connectionFingerprint(for: targetServerID)
-        let storeRef = cacheStore
-        let diskHit = await storeRef.loadDashboard(
+
+        let diskHit = await cacheStore.loadDashboard(
             uid: dashboardUID,
             serverID: targetServerID,
-            expectedFingerprint: expectedFingerprint
+            connectionHash: connHash
         )
         guard let diskHit else { return nil }
-        // Reject if cache was invalidated or credentials became unverified while awaiting disk I/O.
         guard connectionRevision(for: targetServerID) == revisionBefore,
-              canUseCacheForServer(targetServerID)
+              resolvedConnectionHash(for: targetServerID) == connHash
         else {
             return nil
         }
-        // Promote disk hit into L1 without clobbering a fresher snapshot that arrived meanwhile.
-        if let existing = cachedDashboard(for: dashboardUID, serverID: targetServerID),
-           existing.updatedAt >= diskHit.updatedAt
-        {
+        if let existing = dashboardCache[ramKey], existing.updatedAt >= diskHit.updatedAt {
             return existing
         }
-        storeInMemoryDashboardCache(diskHit)
+        storeInMemoryDashboardCache(diskHit, connectionHash: connHash)
         return diskHit
     }
 
@@ -608,22 +746,20 @@ final class AppState {
         if let expectedRevision, connectionRevision(for: targetServerID) != expectedRevision {
             return
         }
+        guard let connHash = resolvedConnectionHash(for: targetServerID) else { return }
         var stamped = snapshot
-        if stamped.connectionFingerprint == nil {
-            stamped.connectionFingerprint = connectionFingerprint(for: targetServerID)
-        }
-        storeInMemoryDashboardCache(stamped)
+        stamped.connectionHash = connHash
+        storeInMemoryDashboardCache(stamped, connectionHash: connHash)
         guard stamped.serverID != ServerProfile.demoServerID else { return }
-        let seq = nextCacheSequence()
-        let storeRef = cacheStore
-        let payload = stamped
-        Task.detached(priority: .utility) {
-            await storeRef.saveDashboard(payload, sequence: seq)
-        }
+        cacheStore.enqueueSaveDashboard(stamped, connectionHash: connHash)
     }
 
-    private func storeInMemoryDashboardCache(_ snapshot: CachedDashboardState) {
-        let key = dashboardLayoutKey(for: snapshot.dashboardUID, serverID: snapshot.serverID)
+    private func storeInMemoryDashboardCache(_ snapshot: CachedDashboardState, connectionHash: String) {
+        let key = dashboardCacheKey(
+            for: snapshot.dashboardUID,
+            serverID: snapshot.serverID ?? activeServerID,
+            connectionHash: connectionHash
+        )
         dashboardCache[key] = snapshot
         dashboardCacheOrder.removeAll { $0 == key }
         dashboardCacheOrder.append(key)
@@ -639,6 +775,7 @@ final class AppState {
         datasources: [DatasourceInfo],
         updatedAt: Date = Date()
     ) {
+        guard let connHash = resolvedConnectionHash(for: serverID) else { return }
         let revision = connectionRevision(for: serverID)
         liveCatalogRevisionByServer[serverID] = revision
         let catalog = CachedServerCatalog(
@@ -646,41 +783,35 @@ final class AppState {
             dashboards: dashboards,
             datasources: datasources,
             updatedAt: updatedAt,
-            connectionFingerprint: connectionFingerprint(for: serverID)
+            connectionHash: connHash
         )
         serverCatalogCache[serverID] = catalog
         guard serverID != ServerProfile.demoServerID else { return }
-        let seq = nextCacheSequence()
-        let storeRef = cacheStore
-        Task.detached(priority: .utility) {
-            await storeRef.saveCatalog(catalog, sequence: seq)
-        }
+        cacheStore.enqueueSaveCatalog(catalog, connectionHash: connHash)
     }
 
     /// Warms the dashboard list and most recent dashboard snapshots for `serverID` from disk on a
     /// background thread so launch and server switches render immediately with zero main-thread I/O.
     func scheduleCacheHydration(for serverID: UUID) {
         guard serverID != ServerProfile.demoServerID else { return }
-        guard canUseCacheForServer(serverID) else { return }
+        guard let connHash = resolvedConnectionHash(for: serverID) else { return }
         let revisionBefore = connectionRevision(for: serverID)
         guard liveCatalogRevisionByServer[serverID] != revisionBefore else { return }
-        let expectedFingerprint = connectionFingerprint(for: serverID)
 
         cacheHydrationTask?.cancel()
         let storeRef = cacheStore
         let maxRecent = Self.maxCachedDashboards
         cacheHydrationTask = Task { [weak self] in
-            async let diskCatalog = storeRef.loadCatalog(for: serverID, expectedFingerprint: expectedFingerprint)
-            async let diskDashboards = storeRef.loadRecentDashboards(
+            let catalog = await storeRef.loadCatalog(for: serverID, connectionHash: connHash)
+            guard !Task.isCancelled else { return }
+            let recent = await storeRef.loadRecentDashboards(
                 for: serverID,
-                limit: maxRecent,
-                expectedFingerprint: expectedFingerprint
+                connectionHash: connHash,
+                limit: maxRecent
             )
-            let (catalog, recent) = await (diskCatalog, diskDashboards)
             guard !Task.isCancelled, let self else { return }
-            // Drop results if the server was invalidated, removed, or lost credentials in flight.
             guard self.connectionRevision(for: serverID) == revisionBefore,
-                  self.canUseCacheForServer(serverID)
+                  self.resolvedConnectionHash(for: serverID) == connHash
             else { return }
 
             if let catalog, self.liveCatalogRevisionByServer[serverID] != revisionBefore {
@@ -703,11 +834,15 @@ final class AppState {
 
             // Insert oldest-first so the most recently used snapshot ends up at the MRU tail.
             for snapshot in recent.reversed() {
-                let key = self.dashboardLayoutKey(for: snapshot.dashboardUID, serverID: snapshot.serverID)
+                let key = self.dashboardCacheKey(
+                    for: snapshot.dashboardUID,
+                    serverID: snapshot.serverID,
+                    connectionHash: connHash
+                )
                 if let existing = self.dashboardCache[key], existing.updatedAt >= snapshot.updatedAt {
                     continue
                 }
-                self.storeInMemoryDashboardCache(snapshot)
+                self.storeInMemoryDashboardCache(snapshot, connectionHash: connHash)
             }
         }
     }
@@ -728,11 +863,7 @@ final class AppState {
             serverCatalogCache.removeAll()
             liveCatalogRevisionByServer.removeAll()
         }
-        let seq = nextCacheSequence()
-        let storeRef = cacheStore
-        Task.detached(priority: .utility) {
-            await storeRef.clear(for: serverID, sequence: seq)
-        }
+        cacheStore.enqueueClear(for: serverID)
     }
 
     private func pruneDashboardCache(keepingServerIDs validServerIDs: Set<UUID>) {
@@ -754,11 +885,7 @@ final class AppState {
         dashboardCacheOrder.removeAll { removedKeys.contains($0) }
         serverCatalogCache = serverCatalogCache.filter { validServerIDs.contains($0.key) }
         liveCatalogRevisionByServer = liveCatalogRevisionByServer.filter { validServerIDs.contains($0.key) }
-        let seq = nextCacheSequence()
-        let storeRef = cacheStore
-        Task.detached(priority: .utility) {
-            await storeRef.prune(keepingServerIDs: validServerIDs, sequence: seq)
-        }
+        cacheStore.enqueuePrune(keepingServerIDs: validServerIDs)
     }
 
     func dashboardLayout(for dashboardUID: String, serverID: UUID? = nil) -> DashboardLayoutState {
@@ -965,6 +1092,7 @@ final class AppState {
         }
 
         activeServerID = demoProfile.id
+        verifiedConnectionHashByServer[demoProfile.id] = "demo"
         hasToken = true
         favorites = store.loadFavorites(for: demoProfile.id)
         selectedTab = .dashboards
@@ -1158,9 +1286,19 @@ final class AppState {
         }
         // A sign-in that was given up on (a deadline, a closed form) saves nothing.
         try Task.checkCancellation()
+        let previousHash: String? = servers.first(where: { $0.id == savedProfile.id }).flatMap {
+            verifiedConnectionHashByServer[$0.id] ?? computeEffectiveConnectionHashSync(for: $0)
+        }
+        let newHash = ServerProfile.effectiveConnectionHash(
+            profile: savedProfile,
+            token: cleanSecret,
+            customHeaders: cleanedHeaders
+        )
         store.upsertServer(savedProfile, token: cleanSecret, customHeaders: cleanedHeaders, makeActive: makeActive)
-        verifiedCredentialServerIDs.insert(savedProfile.id)
-        clearDashboardCache(for: savedProfile.id)
+        verifiedConnectionHashByServer[savedProfile.id] = newHash
+        if previousHash != newHash {
+            clearDashboardCache(for: savedProfile.id)
+        }
         // Connecting a real server cleanly exits temporary Demo Mode so Demo never lingers in the server list
         if hasDemoServer {
             store.removeServer(id: ServerProfile.demoServerID)
@@ -1287,6 +1425,7 @@ final class AppState {
 
         // A sign-in that was given up on (a deadline, a closed form) saves nothing.
         try Task.checkCancellation()
+        let previousHash = verifiedConnectionHashByServer[id] ?? computeEffectiveConnectionHashSync(for: current)
         let now = storedCredentials(for: id)
         if target.authMethod != .anonymous, now.token == startedFrom.token, now.token != cleanSecret {
             store.saveToken(cleanSecret, for: id)
@@ -1298,10 +1437,15 @@ final class AppState {
         if !headers.isEmpty, typedHeaders != startedFrom.headers, now.headers == startedFrom.headers {
             store.saveCustomHeaders(headers, for: id)
         }
-        // New credentials or proxy headers invalidate any cached snapshots under this server ID.
-        clearDashboardCache(for: id)
-        if store.hasCredentials(for: current) {
-            verifiedCredentialServerIDs.insert(id)
+        // Invalidate cached snapshots only when the effective credentials or headers changed.
+        let newHash = computeEffectiveConnectionHashSync(for: current)
+        if let newHash {
+            verifiedConnectionHashByServer[id] = newHash
+        } else {
+            verifiedConnectionHashByServer.removeValue(forKey: id)
+        }
+        if previousHash != newHash {
+            clearDashboardCache(for: id)
         }
 
         cachedPrometheusUIDsByServer[id] = sources.filter { $0.type == "prometheus" }.map(\.uid)
@@ -1338,6 +1482,7 @@ final class AppState {
     private struct PendingServerSwitch {
         let target: ServerProfile
         let removingDemo: Bool
+        let previousConnectionHash: String?
     }
 
     func selectServerAndTab(serverID: UUID, tab: AppTab) {
@@ -1363,6 +1508,8 @@ final class AppState {
         activeRefreshTask = nil
         activeAlertsTask?.cancel()
         activeAlertsTask = nil
+        cacheHydrationTask?.cancel()
+        cacheHydrationTask = nil
         isLoadingDashboards = false
         isLoadingAlerts = false
 
@@ -1376,73 +1523,86 @@ final class AppState {
             previousRealServerIDBeforeDemo = nil
         }
 
+        let previousConnectionHash = verifiedConnectionHashByServer[serverID]
         activeServerID = serverID
-        let credentialsAlreadyVerified = target.isDemo
-            || target.authMethod == .anonymous
-            || verifiedCredentialServerIDs.contains(serverID)
-        hasToken = credentialsAlreadyVerified
+        if target.isDemo {
+            verifiedConnectionHashByServer[serverID] = "demo"
+            hasToken = true
+        } else {
+            // Require fresh credential & header hash verification before showing cached catalog or
+            // dashboard snapshots, even when returning to a server visited earlier in this session.
+            verifiedConnectionHashByServer.removeValue(forKey: serverID)
+            hasToken = target.authMethod == .anonymous ? true : hasToken
+        }
         favorites = store.loadFavorites(for: serverID)
         hasLiveDashboards = false
-        if credentialsAlreadyVerified,
-           let cachedCatalog = serverCatalogCache[serverID],
-           cachedCatalog.connectionFingerprint == target.connectionFingerprint
-        {
-            dashboards = cachedCatalog.dashboards
-            datasources = cachedCatalog.datasources
-            dashboardsUpdatedAt = cachedCatalog.updatedAt
-        } else {
-            dashboards = []
-            datasources = []
-            dashboardsUpdatedAt = nil
-            if credentialsAlreadyVerified, !target.isDemo {
-                scheduleCacheHydration(for: serverID)
-            }
-        }
+        dashboards = []
+        datasources = []
+        dashboardsUpdatedAt = nil
         activeDashboardUID = nil
         self.pendingDashboardUID = pendingDashboardUID
         lastError = nil
         alertsSnapshot = alertsByServer[serverID] ?? AlertsSnapshot(activeAlerts: [], rules: [])
         refreshNonce += 1
 
-        return PendingServerSwitch(target: target, removingDemo: removingDemo)
+        return PendingServerSwitch(
+            target: target,
+            removingDemo: removingDemo,
+            previousConnectionHash: previousConnectionHash
+        )
     }
 
     private func finishServerSwitch(_ pending: PendingServerSwitch) async {
         let serverID = pending.target.id
         let target = pending.target
         let removingDemo = pending.removingDemo
+        let previousHash = pending.previousConnectionHash
         let storeRef = store
-        let needsCredentialCheck = !target.isDemo && target.authMethod != .anonymous
-        let verifiedCredentials = await Task.detached(priority: .userInitiated) { () -> Bool in
+
+        await Task.detached(priority: .userInitiated) {
             if removingDemo {
                 storeRef.removeServer(id: ServerProfile.demoServerID)
             }
             storeRef.setActiveServer(id: serverID)
-            return needsCredentialCheck ? storeRef.hasCredentials(for: target) : true
         }.value
 
-        guard activeServerID == serverID else { return }
-        if verifiedCredentials {
-            verifiedCredentialServerIDs.insert(serverID)
+        let verified: VerifiedServerCredentials
+        if target.isDemo {
+            verified = VerifiedServerCredentials(hasCredentials: true, connectionHash: "demo")
         } else {
-            verifiedCredentialServerIDs.remove(serverID)
+            verified = await credentialVerifier(target, store)
         }
-        hasToken = verifiedCredentials
-        if verifiedCredentials && !hasLiveDashboards && dashboards.isEmpty {
-            if let cachedCatalog = serverCatalogCache[serverID],
-               cachedCatalog.connectionFingerprint == target.connectionFingerprint
-            {
-                dashboards = cachedCatalog.dashboards
-                datasources = cachedCatalog.datasources
-                dashboardsUpdatedAt = cachedCatalog.updatedAt
-            } else if !target.isDemo {
-                scheduleCacheHydration(for: serverID)
+
+        guard activeServerID == serverID else { return }
+
+        if verified.hasCredentials, let newHash = verified.connectionHash {
+            if let previousHash, previousHash != newHash {
+                clearDashboardCache(for: serverID)
             }
-        } else if !verifiedCredentials {
+            verifiedConnectionHashByServer[serverID] = newHash
+            hasToken = true
+            if !hasLiveDashboards && dashboards.isEmpty {
+                if let cachedCatalog = serverCatalogCache[serverID],
+                   cachedCatalog.connectionHash == newHash
+                {
+                    dashboards = cachedCatalog.dashboards
+                    datasources = cachedCatalog.datasources
+                    dashboardsUpdatedAt = cachedCatalog.updatedAt
+                } else if !target.isDemo {
+                    scheduleCacheHydration(for: serverID)
+                }
+            }
+        } else {
+            verifiedConnectionHashByServer.removeValue(forKey: serverID)
+            hasToken = false
+            if previousHash != nil {
+                clearDashboardCache(for: serverID)
+            }
             dashboards = []
             datasources = []
             dashboardsUpdatedAt = nil
         }
+
         if removingDemo {
             notificationPrefs = store.loadNotificationPreferences()
             await reconcileNotifications()
@@ -1459,7 +1619,9 @@ final class AppState {
 
     func updateServerMetadata(_ profile: ServerProfile, customHeaders: [CustomHTTPHeader]? = nil) {
         let previous = servers.first(where: { $0.id == profile.id })
-        let connectionChanged = previous?.connectionFingerprint != profile.connectionFingerprint || customHeaders != nil
+        let previousHash: String? = previous.flatMap {
+            verifiedConnectionHashByServer[$0.id] ?? computeEffectiveConnectionHashSync(for: $0)
+        }
         store.upsertServer(profile, token: nil, customHeaders: customHeaders, makeActive: false)
         syncEngine.recordServerUpsert(profile)
         if isICloudSyncEnabled { lastICloudSyncDate = Date() }
@@ -1467,6 +1629,15 @@ final class AppState {
         pinnedPanels = store.loadPinnedPanels()
         pinnedDashboards = store.loadPinnedDashboards()
         notificationPrefs = store.loadNotificationPreferences()
+
+        let updatedProfile = servers.first(where: { $0.id == profile.id }) ?? profile
+        let newHash = computeEffectiveConnectionHashSync(for: updatedProfile)
+        let connectionChanged = previousHash != newHash
+        if let newHash {
+            verifiedConnectionHashByServer[profile.id] = newHash
+        } else {
+            verifiedConnectionHashByServer.removeValue(forKey: profile.id)
+        }
         if connectionChanged {
             clearDashboardCache(for: profile.id)
             if profile.id == activeServerID {
@@ -1474,12 +1645,7 @@ final class AppState {
                 dashboards = []
                 datasources = []
                 dashboardsUpdatedAt = nil
-                hasToken = store.hasCredentials(for: profile)
-                if hasToken {
-                    verifiedCredentialServerIDs.insert(profile.id)
-                } else {
-                    verifiedCredentialServerIDs.remove(profile.id)
-                }
+                hasToken = (newHash != nil)
                 refreshNonce += 1
                 Task { await refreshAll() }
             }
@@ -1497,7 +1663,7 @@ final class AppState {
         alertsByServer.removeValue(forKey: id)
         cachedPrometheusUIDsByServer.removeValue(forKey: id)
         lastAlertsRefreshByServer.removeValue(forKey: id)
-        verifiedCredentialServerIDs.remove(id)
+        verifiedConnectionHashByServer.removeValue(forKey: id)
         clearDashboardCache(for: id)
         if wasActive {
             activeRefreshTask?.cancel()
@@ -1529,17 +1695,18 @@ final class AppState {
             activeServerID = store.loadActiveServerID()
             hasLiveDashboards = false
             if let next = activeServer {
-                hasToken = store.hasCredentials(for: next)
-                if hasToken {
-                    verifiedCredentialServerIDs.insert(next.id)
+                let nextHash = computeEffectiveConnectionHashSync(for: next)
+                hasToken = (nextHash != nil)
+                if let nextHash {
+                    verifiedConnectionHashByServer[next.id] = nextHash
                 } else {
-                    verifiedCredentialServerIDs.remove(next.id)
+                    verifiedConnectionHashByServer.removeValue(forKey: next.id)
                 }
                 favorites = store.loadFavorites(for: next.id)
                 alertsSnapshot = alertsByServer[next.id] ?? AlertsSnapshot(activeAlerts: [], rules: [])
-                if hasToken,
+                if let nextHash,
                    let cached = serverCatalogCache[next.id],
-                   cached.connectionFingerprint == next.connectionFingerprint
+                   cached.connectionHash == nextHash
                 {
                     dashboards = cached.dashboards
                     datasources = cached.datasources
@@ -2212,7 +2379,7 @@ final class AppState {
         servers = []
         activeServerID = nil
         hasToken = false
-        verifiedCredentialServerIDs.removeAll()
+        verifiedConnectionHashByServer.removeAll()
         dashboards = []
         datasources = []
         hasLiveDashboards = false

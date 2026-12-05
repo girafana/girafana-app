@@ -87,6 +87,7 @@ struct GirafanaApp: App {
                         PushRelayManager.shared.scheduleRefresh()
                         Task {
                             await appState.syncICloudNow()
+                            await appState.refreshActiveServerConnectionHashIfNeeded()
                             if appState.isConfigured {
                                 await appState.refreshAlerts(announceNew: true, force: false)
                             } else {
