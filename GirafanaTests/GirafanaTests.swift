@@ -1640,6 +1640,67 @@ final class GirafanaTests: XCTestCase {
         XCTAssertNil(prefs.lastCheckedAt)
         XCTAssertTrue(prefs.seenFiringIDs.isEmpty)
     }
+
+    @MainActor
+    func testOrderedDashboardsPutsFavoritesFirstAndMatchesRotationPlaylist() {
+        let state = AppState()
+        let alpha = DashboardSummary(uid: "alpha", title: "Alpha")
+        let beta = DashboardSummary(uid: "beta", title: "Beta")
+        let gamma = DashboardSummary(uid: "gamma", title: "Gamma")
+        let delta = DashboardSummary(uid: "delta", title: "Delta")
+        state.dashboards = [alpha, beta, gamma, delta]
+        state.favorites = ["gamma", "beta"]
+
+        XCTAssertEqual(state.orderedDashboards.map(\.uid), ["beta", "gamma", "alpha", "delta"])
+
+        state.rotationPrefs.scope = .all
+        XCTAssertEqual(state.rotationPlaylist.map(\.uid), ["beta", "gamma", "alpha", "delta"])
+
+        state.rotationPrefs.scope = .favorites
+        XCTAssertEqual(state.rotationPlaylist.map(\.uid), ["beta", "gamma"])
+    }
+
+    @MainActor
+    func testDashboardCacheStoresEvictsAndClearsByServer() {
+        let state = AppState()
+        let serverA = UUID()
+        let serverB = UUID()
+        state.activeServerID = serverA
+
+        func makeSnapshot(uid: String, serverID: UUID) -> CachedDashboardState {
+            CachedDashboardState(
+                serverID: serverID,
+                dashboardUID: uid,
+                document: DashboardDocument(uid: uid, title: uid, tags: nil, panels: nil, templating: nil),
+                panelData: [:],
+                variableValues: ["env": "prod"],
+                dynamicVariableOptions: [:],
+                timeRange: .h6,
+                loadDurationMs: 42,
+                updatedAt: Date()
+            )
+        }
+
+        // Fill past the 10-entry LRU limit; re-caching d0 keeps it alive while d1 gets evicted.
+        for i in 0..<10 {
+            state.cacheDashboard(makeSnapshot(uid: "d\(i)", serverID: serverA))
+        }
+        state.cacheDashboard(makeSnapshot(uid: "d0", serverID: serverA))
+        state.cacheDashboard(makeSnapshot(uid: "d10", serverID: serverA))
+
+        XCTAssertNotNil(state.cachedDashboard(for: "d0", serverID: serverA))
+        XCTAssertNil(state.cachedDashboard(for: "d1", serverID: serverA))
+        XCTAssertNotNil(state.cachedDashboard(for: "d10", serverID: serverA))
+
+        // Server-scoped clear removes only that server's snapshots.
+        state.cacheDashboard(makeSnapshot(uid: "other", serverID: serverB))
+        state.clearDashboardCache(for: serverA)
+        XCTAssertNil(state.cachedDashboard(for: "d10", serverID: serverA))
+        XCTAssertNotNil(state.cachedDashboard(for: "other", serverID: serverB))
+
+        state.clearDashboardCache()
+        XCTAssertNil(state.cachedDashboard(for: "other", serverID: serverB))
+    }
 }
 
 private func alertSnapshot(_ ids: String...) -> AlertsSnapshot {

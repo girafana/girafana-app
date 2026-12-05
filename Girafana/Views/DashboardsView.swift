@@ -128,7 +128,11 @@ struct DashboardsView: View {
                         }
                     }
                     .navigationDestination(for: DashboardSummary.self) { summary in
+                        #if os(iOS)
+                        DashboardPagerView(initialSummary: summary)
+                        #else
                         DashboardDetailView(summary: summary)
+                        #endif
                     }
                 }
             }
@@ -165,7 +169,9 @@ struct DashboardsView: View {
         .onChange(of: appState.dashboards) { _, _ in
             if splitSelection == nil || !appState.dashboards.contains(where: { $0.uid == splitSelection?.uid }) {
                 splitSelection = defaultDashboard
-                appState.activeDashboardUID = splitSelection?.uid
+                if isWideLayout {
+                    appState.activeDashboardUID = splitSelection?.uid
+                }
             }
             openPendingDashboard(appState.pendingDashboardUID)
         }
@@ -276,9 +282,10 @@ struct DashboardsView: View {
         guard let uid, !uid.isEmpty else { return }
         if let target = appState.dashboards.first(where: { $0.uid == uid }) {
             appState.activeDashboardUID = target.uid
+            appState.setLastSelectedDashboardUID(target.uid)
             if isWideLayout {
                 splitSelection = target
-            } else {
+            } else if navPath.isEmpty {
                 navPath = [target]
             }
             appState.pendingDashboardUID = nil
@@ -626,20 +633,24 @@ struct DashboardDetailColumn: View {
     @Environment(AppState.self) private var appState
 
     private var summary: DashboardSummary? {
-        let dashboards = appState.dashboards
+        let dashboards = appState.orderedDashboards
         if let uid = appState.activeDashboardUID, let match = dashboards.first(where: { $0.uid == uid }) {
             return match
         }
         if let saved = appState.lastSelectedDashboardUID(), let match = dashboards.first(where: { $0.uid == saved }) {
             return match
         }
-        return dashboards.first(where: { appState.favorites.contains($0.uid) }) ?? dashboards.first
+        return dashboards.first
     }
 
     var body: some View {
         NavigationStack {
             if let summary {
+                #if os(iOS)
+                DashboardPagerView(initialSummary: summary)
+                #else
                 DashboardDetailView(summary: summary)
+                #endif
             } else {
                 ContentUnavailableView(
                     "Select a Dashboard",
