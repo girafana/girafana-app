@@ -1818,7 +1818,101 @@ final class GirafanaTests: XCTestCase {
         state.clearDashboardCache()
         XCTAssertNil(state.cachedDashboard(for: "other", serverID: serverB))
     }
+
+    #if os(iOS)
+    @MainActor
+    func testBackgroundRefreshRunsAndExpiresOffMainThread() async {
+        let queue = DispatchQueue(label: "app.girafana.tests.bgrefresh")
+
+        // 1. Normal completion launched from a background queue (matching BGTaskScheduler using: nil).
+        let successTask = FakeBackgroundRefreshTask()
+        let completed = XCTestExpectation(description: "Background refresh completed")
+        successTask.onComplete = { _ in completed.fulfill() }
+
+        let launchedOnBackground = XCTestExpectation(description: "Launch ran off main thread")
+        let ranRefreshOnMain = XCTestExpectation(description: "Refresh ran on MainActor")
+        queue.async {
+            XCTAssertFalse(Thread.isMainThread)
+            AlertNotificationManager.startBackgroundRefresh(successTask) {
+                MainActor.assertIsolated()
+                ranRefreshOnMain.fulfill()
+                return true
+            }
+            launchedOnBackground.fulfill()
+        }
+
+        await fulfillment(of: [launchedOnBackground, ranRefreshOnMain, completed], timeout: 5)
+        XCTAssertTrue(successTask.hadExpirationHandlerAtCompletion)
+        XCTAssertEqual(successTask.completionResults, [true])
+
+        // 2. Expiration invoked from a background queue cancels in-flight work and reports failure.
+        let expiringTask = FakeBackgroundRefreshTask()
+        let started = XCTestExpectation(description: "Expiring refresh started")
+        let cancelled = XCTestExpectation(description: "Expiring refresh observed cancellation")
+        let expiredCompleted = XCTestExpectation(description: "Expiring refresh completed")
+        expiringTask.onComplete = { _ in expiredCompleted.fulfill() }
+
+        queue.async {
+            XCTAssertFalse(Thread.isMainThread)
+            AlertNotificationManager.startBackgroundRefresh(expiringTask) {
+                started.fulfill()
+                try? await Task.sleep(for: .seconds(10))
+                if Task.isCancelled { cancelled.fulfill() }
+                return true
+            }
+        }
+
+        await fulfillment(of: [started], timeout: 5)
+        let expiredOnBackground = XCTestExpectation(description: "Expiration ran off main thread")
+        queue.async {
+            XCTAssertFalse(Thread.isMainThread)
+            expiringTask.expirationHandler?()
+            expiredOnBackground.fulfill()
+        }
+
+        await fulfillment(of: [expiredOnBackground, cancelled, expiredCompleted], timeout: 5)
+        XCTAssertEqual(expiringTask.completionResults, [false])
+    }
+    #endif
 }
+
+#if os(iOS)
+private final class FakeBackgroundRefreshTask: BackgroundRefreshTaskHandling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _expirationHandler: (() -> Void)?
+    private var _hadExpirationHandlerAtCompletion = false
+    private var _completionResults: [Bool] = []
+    private var _onComplete: (@Sendable (Bool) -> Void)?
+
+    var expirationHandler: (() -> Void)? {
+        get { lock.withLock { _expirationHandler } }
+        set { lock.withLock { _expirationHandler = newValue } }
+    }
+
+    var onComplete: (@Sendable (Bool) -> Void)? {
+        get { lock.withLock { _onComplete } }
+        set { lock.withLock { _onComplete = newValue } }
+    }
+
+    var hadExpirationHandlerAtCompletion: Bool {
+        lock.withLock { _hadExpirationHandlerAtCompletion }
+    }
+
+    var completionResults: [Bool] {
+        lock.withLock { _completionResults }
+    }
+
+    func setTaskCompleted(success: Bool) {
+        let callback: (@Sendable (Bool) -> Void)? = lock.withLock {
+            _hadExpirationHandlerAtCompletion = _expirationHandler != nil
+            _completionResults.append(success)
+            _expirationHandler = nil
+            return _onComplete
+        }
+        callback?(success)
+    }
+}
+#endif
 
 private func alertSnapshot(_ ids: String...) -> AlertsSnapshot {
     AlertsSnapshot(activeAlerts: ids.map { id in
