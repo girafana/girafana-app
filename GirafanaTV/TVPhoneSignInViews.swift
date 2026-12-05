@@ -70,6 +70,13 @@ struct TVPhoneSignInPanel: View {
                 // No code until someone here asks for one.
                 warning(message)
                 Button("New Code") { signIn?.startOver() }
+            } else if signIn?.status == .signingIn {
+                // The code has been used: showing it again would look like starting over.
+                HStack(spacing: 16) {
+                    GirafanaSpinner(size: 28)
+                    Text("Signing in…")
+                }
+                .font(.callout)
             } else {
                 Group {
                     if let image = signIn?.qrImage {
@@ -93,12 +100,6 @@ struct TVPhoneSignInPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 switch signIn?.status {
-                case .signingIn:
-                    HStack(spacing: 16) {
-                        GirafanaSpinner(size: 28)
-                        Text("Signing in…")
-                    }
-                    .font(.callout)
                 case .failed(let message):
                     warning(message)
                 default:

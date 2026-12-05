@@ -39,6 +39,9 @@ enum TVTab: Hashable {
 struct TVRootView: View {
     @Environment(AppState.self) private var appState
     @Environment(PurchaseManager.self) private var purchases
+    #if DEBUG
+    @State private var debugShowsServerForm = false
+    #endif
 
     var body: some View {
         @Bindable var state = appState
@@ -49,14 +52,21 @@ struct TVRootView: View {
                 TVWelcomeView()
             }
         }
-        .sheet(item: $state.paywallRequest) { request in
+        .fullScreenCover(item: $state.paywallRequest) { request in
             PaywallView(highlightedFeature: request.feature)
                 .environment(purchases)
         }
         #if DEBUG
+        .fullScreenCover(isPresented: $debugShowsServerForm) {
+            TVServerFormView(mode: .new)
+        }
         .task {
+            debugShowsServerForm = TVDebugLaunch.sheet == "addServer"
             if TVDebugLaunch.demo, !appState.isDemoActive {
                 await appState.activateDemoServer()
+            }
+            if TVDebugLaunch.sheet == "paywall" {
+                appState.presentPaywall(for: .appleTV)
             }
         }
         #endif
@@ -65,10 +75,12 @@ struct TVRootView: View {
 
 #if DEBUG
 /// The tvOS Simulator can't be clicked from a script, so screenshots start from launch arguments:
-/// `-GirafanaTVDemo YES`, `-GirafanaTVWallboard YES`, `-GirafanaTVTab alerts|settings`.
+/// `-GirafanaTVDemo YES`, `-GirafanaTVWallboard YES`, `-GirafanaTVTab alerts|settings`,
+/// `-GirafanaTVSheet paywall|addServer`.
 enum TVDebugLaunch {
     static var demo: Bool { UserDefaults.standard.bool(forKey: "GirafanaTVDemo") }
     static var wallboard: Bool { UserDefaults.standard.bool(forKey: "GirafanaTVWallboard") }
+    static var sheet: String? { UserDefaults.standard.string(forKey: "GirafanaTVSheet") }
     static var tab: TVTab? {
         switch UserDefaults.standard.string(forKey: "GirafanaTVTab") {
         case "alerts": .alerts

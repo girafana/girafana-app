@@ -123,7 +123,7 @@ struct TVWallboardView: View {
             appState.isRotationSuspended = false
             appState.stopRotation()
         }
-        .sheet(isPresented: $showingPaywall) {
+        .fullScreenCover(isPresented: $showingPaywall) {
             PaywallView(highlightedFeature: .wallboardRotation)
                 .environment(purchases)
         }

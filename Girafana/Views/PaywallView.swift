@@ -26,6 +26,109 @@ struct PaywallView: View {
     }
 
     var body: some View {
+        content
+            .onAppear {
+                if !isBusy {
+                    purchases.errorMessage = nil
+                }
+            }
+            .task {
+                await purchases.loadProducts()
+            }
+            .interactiveDismissDisabled(isPurchaseInFlight)
+    }
+
+    #if os(tvOS)
+    /// Apple TV has the whole screen and is read from the sofa: what Pro adds on the left, the
+    /// plans and the buttons on the right, nothing to scroll. The Menu button closes it.
+    private var content: some View {
+        HStack(alignment: .center, spacing: 64) {
+            VStack(alignment: .leading, spacing: 36) {
+                tvHeaderSection
+                tvFeatureGrid
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(spacing: 28) {
+                if let highlightedFeature {
+                    highlightedCallout(highlightedFeature)
+                }
+                planPickerSection
+                ctaSection
+                legalFooterSection
+            }
+            .frame(width: 680)
+            .focusSection()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.girafanaGroupedBackground.ignoresSafeArea())
+        .onExitCommand {
+            if !isPurchaseInFlight { dismiss() }
+        }
+        .fullScreenCover(isPresented: $showingPrivacySheet) {
+            PrivacyPromiseSheet()
+        }
+    }
+
+    private var tvHeaderSection: some View {
+        HStack(alignment: .center, spacing: 36) {
+            Image("GiraffeMascot")
+                .resizable()
+                .scaledToFill()
+                .frame(width: 130, height: 130)
+                .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+                .shadow(color: Color.accentColor.opacity(0.25), radius: 24, y: 10)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 18) {
+                    Text("Girafana Pro")
+                        .font(.system(.title2, design: .rounded, weight: .bold))
+                    Text("UNIVERSAL")
+                        .font(.system(.caption2, design: .rounded, weight: .bold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                        .foregroundStyle(Color.primary)
+                }
+
+                Text("One purchase covers iPhone, iPad, Mac, Apple TV, and widgets. Built for self-hosted Grafana OSS with zero cloud middleman.")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var tvFeatureGrid: some View {
+        LazyVGrid(
+            columns: [
+                GridItem(.flexible(), spacing: 40, alignment: .topLeading),
+                GridItem(.flexible(), alignment: .topLeading)
+            ],
+            alignment: .leading,
+            spacing: 26
+        ) {
+            ForEach(ProFeature.allCases) { feature in
+                HStack(alignment: .top, spacing: 16) {
+                    Image(systemName: feature.systemImage)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 40)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(feature.title)
+                            .font(.caption.weight(.semibold))
+                        Text(feature.summary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+    #else
+    private var content: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 22) {
@@ -57,15 +160,6 @@ struct PaywallView: View {
                         .disabled(isPurchaseInFlight)
                 }
             }
-            .onAppear {
-                if !isBusy {
-                    purchases.errorMessage = nil
-                }
-            }
-            .task {
-                await purchases.loadProducts()
-            }
-            .interactiveDismissDisabled(isPurchaseInFlight)
             .sheet(isPresented: $showingPrivacySheet) {
                 PrivacyPromiseSheet()
             }
@@ -74,6 +168,7 @@ struct PaywallView: View {
         .frame(minWidth: 520, minHeight: 680)
         #endif
     }
+    #endif
 
     private var headerSection: some View {
         VStack(spacing: 12) {
@@ -154,8 +249,17 @@ struct PaywallView: View {
         .girafanaCard()
     }
 
+    /// On Apple TV the plan in focus lifts, so the rows need room between them.
+    private static var planSpacing: CGFloat {
+        #if os(tvOS)
+        26
+        #else
+        10
+        #endif
+    }
+
     private var planPickerSection: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: Self.planSpacing) {
             ForEach(orderedPlans) { plan in
                 let isSelected = (selectedPlan == plan)
                 Button {
@@ -187,6 +291,8 @@ struct PaywallView: View {
                             Text(plan.subtitle)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
 
                         Spacer(minLength: 6)
@@ -211,7 +317,7 @@ struct PaywallView: View {
                             )
                     )
                 }
-                .buttonStyle(.plain)
+                .paywallPlanButtonStyle()
                 .disabled(isBusy)
                 .opacity(isBusy && !isSelected ? 0.6 : 1.0)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -257,6 +363,8 @@ struct PaywallView: View {
                         } else {
                             Text(ctaTitle)
                                 .fontWeight(.semibold)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -285,7 +393,7 @@ struct PaywallView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .buttonStyle(.plain)
+            .paywallTextButtonStyle()
             .disabled(isBusy)
             .padding(.top, 2)
         }
@@ -316,7 +424,7 @@ struct PaywallView: View {
                 Button("Privacy Promise") {
                     showingPrivacySheet = true
                 }
-                .buttonStyle(.plain)
+                .paywallTextButtonStyle()
 
                 Text("·").foregroundStyle(.tertiary)
 
@@ -334,6 +442,28 @@ struct PaywallView: View {
         if outcome == .purchased {
             dismiss()
         }
+    }
+}
+
+private extension View {
+    /// A plan row. The remote needs to show which one has focus, which the plain style doesn't.
+    @ViewBuilder
+    func paywallPlanButtonStyle() -> some View {
+        #if os(tvOS)
+        buttonStyle(.card)
+        #else
+        buttonStyle(.plain)
+        #endif
+    }
+
+    /// A text-only button, except on Apple TV, where it keeps the platter that shows focus.
+    @ViewBuilder
+    func paywallTextButtonStyle() -> some View {
+        #if os(tvOS)
+        self
+        #else
+        buttonStyle(.plain)
+        #endif
     }
 }
 

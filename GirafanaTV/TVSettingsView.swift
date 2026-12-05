@@ -16,8 +16,10 @@ struct TVSettingsView: View {
                 iCloudSection
                 proSection
             }
+            // Rows that do something read like the rows beside them, not in the accent colour.
+            .tint(.primary)
         }
-        .sheet(item: $formMode) { mode in
+        .fullScreenCover(item: $formMode) { mode in
             TVServerFormView(mode: mode)
         }
     }
