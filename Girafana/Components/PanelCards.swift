@@ -1287,6 +1287,7 @@ struct TablePanelCard: View {
                         }
                     }
                 }
+                .scrollDisabled(!isHorizontallyScrollable)
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.size.width
                 } action: { newWidth in
@@ -1821,6 +1822,7 @@ struct LogRowView: View {
                                     }
                                 }
                             }
+                            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                             .girafanaTrailingFade()
                             .clipped()
                         }

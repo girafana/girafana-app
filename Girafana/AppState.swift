@@ -17,6 +17,20 @@ struct PaywallRequest: Identifiable, Sendable {
     let feature: ProFeature?
 }
 
+/// In-memory snapshot of a loaded dashboard so swiping back to a recently visited dashboard
+/// renders immediately without flashing a loading spinner or re-querying Grafana right away.
+struct CachedDashboardState {
+    let serverID: UUID?
+    let dashboardUID: String
+    let document: DashboardDocument
+    var panelData: [Int: PanelRenderData]
+    var variableValues: [String: String]
+    var dynamicVariableOptions: [String: [String]]
+    var timeRange: TimeRangePreset
+    var loadDurationMs: Int?
+    var updatedAt: Date
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -81,6 +95,9 @@ final class AppState {
     private var lastAlertsRefreshByServer: [UUID: Date] = [:]
     private var cachedPrometheusUIDsByServer: [UUID: [String]] = [:]
     private var layoutSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var dashboardCache: [String: CachedDashboardState] = [:]
+    @ObservationIgnored private var dashboardCacheOrder: [String] = []
+    private static let maxCachedDashboards = 10
 
     private let store = CredentialStore.shared
     private let syncEngine = CloudSyncEngine.shared
@@ -199,12 +216,19 @@ final class AppState {
         return list
     }
 
+    /// Dashboards in the order the list shows them: favorites first, then the rest.
+    var orderedDashboards: [DashboardSummary] {
+        let favs = dashboards.filter { favorites.contains($0.uid) }
+        let others = dashboards.filter { !favorites.contains($0.uid) }
+        return favs + others
+    }
+
     var rotationPlaylist: [DashboardSummary] {
         if rotationPrefs.scope == .favorites {
             let favs = dashboards.filter { favorites.contains($0.uid) }
             if !favs.isEmpty { return favs }
         }
-        return dashboards
+        return orderedDashboards
     }
 
     var rotationCurrentPosition: (index: Int, total: Int)? {
@@ -373,6 +397,7 @@ final class AppState {
         alertsByServer = alertsByServer.filter { validServerIDs.contains($0.key) }
         cachedPrometheusUIDsByServer = cachedPrometheusUIDsByServer.filter { validServerIDs.contains($0.key) }
         lastAlertsRefreshByServer = lastAlertsRefreshByServer.filter { validServerIDs.contains($0.key) }
+        pruneDashboardCache(keepingServerIDs: validServerIDs)
         reloadWidgets()
         scheduleRelayRefresh()
         Task { await reconcileNotifications() }
@@ -424,6 +449,48 @@ final class AppState {
 
     func dashboardLayoutKey(for dashboardUID: String, serverID: UUID? = nil) -> String {
         LocalLayoutPreferences.makeDashboardKey(serverID: serverID ?? activeServerID, dashboardUID: dashboardUID)
+    }
+
+    // MARK: - In-Memory Dashboard Cache
+
+    func cachedDashboard(for dashboardUID: String, serverID: UUID? = nil) -> CachedDashboardState? {
+        let key = dashboardLayoutKey(for: dashboardUID, serverID: serverID)
+        return dashboardCache[key]
+    }
+
+    func cacheDashboard(_ snapshot: CachedDashboardState) {
+        let key = dashboardLayoutKey(for: snapshot.dashboardUID, serverID: snapshot.serverID)
+        dashboardCache[key] = snapshot
+        dashboardCacheOrder.removeAll { $0 == key }
+        dashboardCacheOrder.append(key)
+        while dashboardCacheOrder.count > Self.maxCachedDashboards {
+            let evicted = dashboardCacheOrder.removeFirst()
+            dashboardCache.removeValue(forKey: evicted)
+        }
+    }
+
+    func clearDashboardCache(for serverID: UUID? = nil) {
+        if let serverID {
+            let removedKeys = Set(dashboardCache.compactMap { $0.value.serverID == serverID ? $0.key : nil })
+            for key in removedKeys {
+                dashboardCache.removeValue(forKey: key)
+            }
+            dashboardCacheOrder.removeAll { removedKeys.contains($0) }
+        } else {
+            dashboardCache.removeAll()
+            dashboardCacheOrder.removeAll()
+        }
+    }
+
+    private func pruneDashboardCache(keepingServerIDs validServerIDs: Set<UUID>) {
+        let removedKeys = Set(dashboardCache.compactMap { key, snapshot in
+            if let sid = snapshot.serverID, !validServerIDs.contains(sid) { return key }
+            return nil
+        })
+        for key in removedKeys {
+            dashboardCache.removeValue(forKey: key)
+        }
+        dashboardCacheOrder.removeAll { removedKeys.contains($0) }
     }
 
     func dashboardLayout(for dashboardUID: String, serverID: UUID? = nil) -> DashboardLayoutState {
@@ -655,6 +722,7 @@ final class AppState {
         alertsByServer.removeValue(forKey: ServerProfile.demoServerID)
         cachedPrometheusUIDsByServer.removeValue(forKey: ServerProfile.demoServerID)
         lastAlertsRefreshByServer.removeValue(forKey: ServerProfile.demoServerID)
+        clearDashboardCache(for: ServerProfile.demoServerID)
         activeAlertsTask?.cancel()
         activeAlertsTask = nil
         alertsRefreshGeneration += 1
@@ -821,6 +889,7 @@ final class AppState {
         // A sign-in that was given up on (a deadline, a closed form) saves nothing.
         try Task.checkCancellation()
         store.upsertServer(savedProfile, token: cleanSecret, customHeaders: cleanedHeaders, makeActive: makeActive)
+        clearDashboardCache(for: savedProfile.id)
         // Connecting a real server cleanly exits temporary Demo Mode so Demo never lingers in the server list
         if hasDemoServer {
             store.removeServer(id: ServerProfile.demoServerID)
@@ -1088,6 +1157,7 @@ final class AppState {
         alertsByServer.removeValue(forKey: id)
         cachedPrometheusUIDsByServer.removeValue(forKey: id)
         lastAlertsRefreshByServer.removeValue(forKey: id)
+        clearDashboardCache(for: id)
         if wasActive {
             activeRefreshTask?.cancel()
             activeRefreshTask = nil
@@ -1700,6 +1770,7 @@ final class AppState {
         alertsByServer = [:]
         cachedPrometheusUIDsByServer = [:]
         lastAlertsRefreshByServer = [:]
+        clearDashboardCache()
         notificationPrefs = store.loadNotificationPreferences()
         localLayout = LocalLayoutPreferences()
         lastError = nil

@@ -3,13 +3,13 @@ import SwiftUI
 struct DashboardDetailView: View {
     let summary: DashboardSummary
     var serverID: UUID? = nil
+    var isActive: Bool = true
+    var showsNavigationChrome: Bool = true
     @Environment(AppState.self) private var appState
-    @Environment(PurchaseManager.self) private var purchases
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.girafanaUsesTabBar) private var usesTabBar
 
     @State private var document: DashboardDocument?
     @State private var loadedServerID: UUID?
@@ -19,6 +19,7 @@ struct DashboardDetailView: View {
     @State private var dynamicVariableOptions: [String: [String]] = [:]
     @State private var isLoading = false
     @State private var loadDurationMs: Int?
+    @State private var lastUpdatedAt: Date?
     @State private var errorMessage: String?
     @State private var selectedLog: LogEntry?
     @State private var selectedTableRow: InspectedTableRow?
@@ -29,21 +30,34 @@ struct DashboardDetailView: View {
     @State private var activeLoadTask: Task<Void, Never>?
     @State private var variableOptionsTask: Task<Void, Never>?
 
+    private static let cacheFreshnessInterval: TimeInterval = 30
+
+    init(
+        summary: DashboardSummary,
+        serverID: UUID? = nil,
+        isActive: Bool = true,
+        showsNavigationChrome: Bool = true,
+        initialSnapshot: CachedDashboardState? = nil
+    ) {
+        self.summary = summary
+        self.serverID = serverID
+        self.isActive = isActive
+        self.showsNavigationChrome = showsNavigationChrome
+        _document = State(initialValue: initialSnapshot?.document)
+        _loadedServerID = State(initialValue: initialSnapshot?.serverID)
+        _panelData = State(initialValue: initialSnapshot?.panelData ?? [:])
+        _timeRange = State(initialValue: initialSnapshot?.timeRange ?? .h6)
+        _variableValues = State(initialValue: initialSnapshot?.variableValues ?? [:])
+        _dynamicVariableOptions = State(initialValue: initialSnapshot?.dynamicVariableOptions ?? [:])
+        _loadDurationMs = State(initialValue: initialSnapshot?.loadDurationMs)
+        _lastUpdatedAt = State(initialValue: initialSnapshot?.updatedAt)
+    }
+
     private var isWideLayout: Bool {
         #if os(macOS) || os(tvOS)
         return true
         #else
         return horizontalSizeClass == .regular
-        #endif
-    }
-
-    /// The toolbar follows the app's layout, not the width: beside the sidebar it has Pin to
-    /// Sidebar and the separate controls; under the tab bar one menu.
-    private var usesSidebarLayout: Bool {
-        #if os(iOS)
-        return !usesTabBar
-        #else
-        return true
         #endif
     }
 
@@ -66,8 +80,8 @@ struct DashboardDetailView: View {
         return appState.activeServer
     }
 
-    private var isPinnedToSidebar: Bool {
-        appState.isDashboardPinned(uid: summary.uid, serverID: effectiveServerID)
+    private var loadTaskID: String {
+        "\(effectiveServerID?.uuidString ?? "none"):\(summary.uid):\(isActive)"
     }
 
     private var metrics: DisplayMetrics {
@@ -382,102 +396,40 @@ struct DashboardDetailView: View {
             containerWidth = newWidth
         }
         .background(Color.girafanaGroupedBackground)
-        .navigationTitle(summary.title)
-        #if os(macOS)
-        .navigationSubtitle(
-            (serverID != nil && appState.hasMultipleServers)
-                ? (targetServer?.displayName ?? "")
-                : ""
+        .modifier(
+            ConditionalDashboardNavigationChrome(
+                isEnabled: showsNavigationChrome,
+                summary: summary,
+                serverID: serverID,
+                isLoading: isLoading,
+                onRefresh: { triggerQueryAll() }
+            )
         )
-        #endif
-        .girafanaInlineTitle()
-        .girafanaHideCompactTabBar(isCompact: !usesSidebarLayout)
-        #if !os(tvOS)
-        .toolbar {
-            if usesSidebarLayout {
-                ToolbarItemGroup(placement: .girafanaTrailing) {
-                    Button {
-                        appState.togglePinDashboard(summary, serverID: effectiveServerID)
-                    } label: {
-                        Label(
-                            isPinnedToSidebar ? "Unpin from Sidebar" : "Pin to Sidebar",
-                            systemImage: isPinnedToSidebar ? "pin.fill" : "pin"
-                        )
-                        .foregroundStyle(isPinnedToSidebar ? Color.accentColor : .primary)
-                    }
-                    .help(isPinnedToSidebar ? "Unpin dashboard from sidebar" : "Pin dashboard to sidebar")
-
-                    Menu {
-                        displayOptionsMenuContent
-                    } label: {
-                        Label("Display Options", systemImage: "textformat.size")
-                    }
-                    .help("Display size, density, columns, and theme")
-
-                    Button(action: toggleRotationHere) {
-                        Label(
-                            appState.isRotating ? "Stop Rotation" : "Start Rotation",
-                            systemImage: appState.isRotating ? "stop.circle.fill" : "play.rectangle"
-                        )
-                        .foregroundStyle(appState.isRotating ? Color.accentColor : .primary)
-                    }
-                    .help(appState.isRotating ? "Stop automatic rotation" : "Start automatic dashboard rotation")
-                }
-            } else {
-                // iPhone: one menu, so the dashboard's title keeps the room it needs.
-                ToolbarItem(placement: .girafanaTrailing) {
-                    Menu {
-                        Button(action: toggleRotationHere) {
-                            Label(
-                                appState.isRotating ? "Stop Rotation" : "Start Rotation",
-                                systemImage: appState.isRotating ? "stop.circle" : "play.rectangle"
-                            )
-                        }
-                        Divider()
-                        displayOptionsMenuContent
-                    } label: {
-                        Label("Dashboard Options", systemImage: "ellipsis")
-                    }
-                }
-            }
-
-            #if os(macOS)
-            if #available(macOS 26.0, *) {
-                ToolbarSpacer(.fixed, placement: .girafanaTrailing)
-            }
-
-            ToolbarItem(placement: .girafanaTrailing) {
-                GirafanaRefreshButton(isLoading: isLoading, restartsWhileLoading: true, help: "Refresh dashboard") {
-                    triggerQueryAll()
-                }
-            }
-            #endif
-        }
-        #endif
         .refreshable {
             await runLoad(forceRefetch: true)
         }
-        .task(id: "\(effectiveServerID?.uuidString ?? "none"):\(summary.uid)") {
-            if effectiveServerID == appState.activeServerID {
+        .task(id: loadTaskID) {
+            guard isActive else { return }
+            if showsNavigationChrome, effectiveServerID == appState.activeServerID {
                 appState.activeDashboardUID = summary.uid
             }
             await runLoad(forceRefetch: false)
+        }
+        .onChange(of: isActive) { _, active in
+            if !active {
+                cancelInFlightTasks()
+            }
         }
         .onChange(of: appState.refreshNonce) { _, _ in
             // An automatic refresh (the wallboard's timer, rotating through one dashboard) skips
             // while a load is still running: that load brings fresh data anyway, and restarting it
             // every 15 s against a 30 s timeout would never let it finish. A change the person
             // makes (time range, a variable, the refresh button) still starts over at once.
-            guard !isLoading else { return }
+            guard isActive, !isLoading else { return }
             triggerQueryAll()
         }
         .onDisappear {
-            activeLoadTask?.cancel()
-            activeLoadTask = nil
-            activeQueryTask?.cancel()
-            activeQueryTask = nil
-            variableOptionsTask?.cancel()
-            variableOptionsTask = nil
+            cancelInFlightTasks()
         }
         .sheet(item: $selectedLog) { entry in
             LogDetailSheet(entry: entry)
@@ -485,6 +437,15 @@ struct DashboardDetailView: View {
         .sheet(item: $selectedTableRow) { row in
             TableRowDetailSheet(inspected: row)
         }
+    }
+
+    private func cancelInFlightTasks() {
+        activeLoadTask?.cancel()
+        activeLoadTask = nil
+        activeQueryTask?.cancel()
+        activeQueryTask = nil
+        variableOptionsTask?.cancel()
+        variableOptionsTask = nil
     }
 
     private var timeRangeBar: some View {
@@ -600,110 +561,10 @@ struct DashboardDetailView: View {
             // Room inside the clip for the chips' 44 pt touch areas; taken back outside.
             .padding(.vertical, 8)
         }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .girafanaTrailingFade()
         .clipped()
         .padding(.vertical, -8)
-    }
-
-    private func toggleRotationHere() {
-        if appState.isRotating || appState.canUseWallboardRotation(isPro: purchases.isPro) {
-            if !appState.isRotating, let sid = effectiveServerID, sid != appState.activeServerID {
-                Task {
-                    await appState.switchServer(to: sid, pendingDashboardUID: summary.uid)
-                    appState.startRotation()
-                }
-            } else {
-                if !appState.isRotating {
-                    appState.activeDashboardUID = summary.uid
-                }
-                appState.toggleRotation()
-            }
-        } else {
-            appState.presentPaywall(for: .wallboardRotation)
-        }
-    }
-
-    @ViewBuilder
-    private var displayOptionsMenuContent: some View {
-            Menu("Text Size (\(appState.displayPrefs.scale.rawValue))") {
-                ForEach(DisplayScale.allCases) { scale in
-                    Button {
-                        var prefs = appState.displayPrefs
-                        prefs.scale = scale
-                        appState.updateDisplayPreferences(prefs)
-                    } label: {
-                        HStack {
-                            Text(scale.rawValue)
-                            if appState.displayPrefs.scale == scale { Image(systemName: "checkmark") }
-                        }
-                    }
-                }
-            }
-
-            Menu("Density (\(appState.displayPrefs.density.rawValue))") {
-                ForEach(DashboardDensity.allCases) { density in
-                    Button {
-                        var prefs = appState.displayPrefs
-                        prefs.density = density
-                        appState.updateDisplayPreferences(prefs)
-                    } label: {
-                        HStack {
-                            Text(density.rawValue)
-                            if appState.displayPrefs.density == density { Image(systemName: "checkmark") }
-                        }
-                    }
-                }
-            }
-
-            Menu("Columns (\(appState.displayPrefs.columns.rawValue))") {
-                ForEach(ColumnOverride.allCases) { col in
-                    Button {
-                        var prefs = appState.displayPrefs
-                        prefs.columns = col
-                        appState.updateDisplayPreferences(prefs)
-                    } label: {
-                        HStack {
-                            Text(col.rawValue)
-                            if appState.displayPrefs.columns == col { Image(systemName: "checkmark") }
-                        }
-                    }
-                }
-            }
-
-            Menu("Appearance (\(appState.displayPrefs.appearance.rawValue))") {
-                ForEach(AppearanceMode.allCases) { mode in
-                    Button {
-                        var prefs = appState.displayPrefs
-                        prefs.appearance = mode
-                        appState.updateDisplayPreferences(prefs)
-                    } label: {
-                        HStack {
-                            Text(mode.rawValue)
-                            if appState.displayPrefs.appearance == mode { Image(systemName: "checkmark") }
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            Toggle("Stat Sparklines", isOn: Binding(
-                get: { appState.displayPrefs.showStatSparklines },
-                set: { newVal in
-                    var prefs = appState.displayPrefs
-                    prefs.showStatSparklines = newVal
-                    appState.updateDisplayPreferences(prefs)
-                }
-            ))
-
-            if appState.hasCustomizedDashboardLayout(for: summary.uid, serverID: effectiveServerID) {
-                Divider()
-                Button(role: .destructive) {
-                    appState.resetDashboardLayout(for: summary.uid, serverID: effectiveServerID)
-                } label: {
-                    Label("Reset Dashboard Layout", systemImage: "arrow.counterclockwise")
-                }
-            }
     }
 
     @ViewBuilder
@@ -906,18 +767,53 @@ struct DashboardDetailView: View {
         loadGeneration += 1
         let gen = loadGeneration
         let currentServerID = effectiveServerID
+        let savedTimeRange = appState.dashboardLayout(for: summary.uid, serverID: currentServerID).timeRange ?? .h6
         let switchingDashboard = document?.uid != summary.uid || loadedServerID != currentServerID
+        var needsDocumentFetch = forceRefetch
+
         if switchingDashboard {
-            document = nil
-            loadedServerID = currentServerID
-            panelData = [:]
-            variableValues = [:]
-            dynamicVariableOptions = [:]
-            loadDurationMs = nil
             selectedLog = nil
             selectedTableRow = nil
-            timeRange = appState.dashboardLayout(for: summary.uid, serverID: currentServerID).timeRange ?? .h6
+            if !forceRefetch, let cached = appState.cachedDashboard(for: summary.uid, serverID: currentServerID) {
+                document = cached.document
+                loadedServerID = currentServerID
+                panelData = cached.panelData
+                variableValues = cached.variableValues
+                dynamicVariableOptions = cached.dynamicVariableOptions
+                loadDurationMs = cached.loadDurationMs
+                lastUpdatedAt = cached.updatedAt
+                timeRange = savedTimeRange
+                if !appState.isRotating,
+                   cached.timeRange == savedTimeRange,
+                   Date().timeIntervalSince(cached.updatedAt) < Self.cacheFreshnessInterval
+                {
+                    return
+                }
+            } else {
+                document = nil
+                loadedServerID = currentServerID
+                panelData = [:]
+                variableValues = [:]
+                dynamicVariableOptions = [:]
+                loadDurationMs = nil
+                lastUpdatedAt = nil
+                timeRange = savedTimeRange
+                needsDocumentFetch = true
+            }
+        } else if !forceRefetch, document != nil {
+            let rangeChanged = timeRange != savedTimeRange
+            if rangeChanged {
+                timeRange = savedTimeRange
+            } else if !appState.isRotating,
+                      let updatedAt = lastUpdatedAt,
+                      Date().timeIntervalSince(updatedAt) < Self.cacheFreshnessInterval
+            {
+                return
+            }
+        } else {
+            needsDocumentFetch = true
         }
+
         isLoading = true
         errorMessage = nil
         defer {
@@ -928,7 +824,7 @@ struct DashboardDetailView: View {
         do {
             let client = try await appState.makeClientAsync(for: currentServerID)
             guard !Task.isCancelled, loadGeneration == gen else { return }
-            if document == nil || forceRefetch || switchingDashboard {
+            if document == nil || needsDocumentFetch {
                 let doc = try await client.fetchDashboard(uid: summary.uid)
                 guard !Task.isCancelled, loadGeneration == gen else { return }
                 document = doc
@@ -971,6 +867,7 @@ struct DashboardDetailView: View {
                             }
                             guard !Task.isCancelled, loadGeneration == gen, !collected.isEmpty else { return }
                             dynamicVariableOptions = collected
+                            persistCacheSnapshot()
                         }
                     }
                 }
@@ -983,10 +880,29 @@ struct DashboardDetailView: View {
         }
     }
 
+    private func persistCacheSnapshot() {
+        guard let document, let updatedAt = lastUpdatedAt else { return }
+        appState.cacheDashboard(
+            CachedDashboardState(
+                serverID: effectiveServerID,
+                dashboardUID: summary.uid,
+                document: document,
+                panelData: panelData,
+                variableValues: variableValues,
+                dynamicVariableOptions: dynamicVariableOptions,
+                timeRange: timeRange,
+                loadDurationMs: loadDurationMs,
+                updatedAt: updatedAt
+            )
+        )
+    }
+
     private func queryAll(generation: Int, existingClient: GrafanaClient?) async {
         let panels = allPanels
         guard !panels.isEmpty else {
             if loadGeneration == generation {
+                lastUpdatedAt = Date()
+                persistCacheSnapshot()
                 isLoading = false
             }
             return
@@ -1021,7 +937,9 @@ struct DashboardDetailView: View {
             guard !Task.isCancelled, loadGeneration == generation else { return }
             panelData = results
             loadDurationMs = Int(Date().timeIntervalSince(started) * 1000)
+            lastUpdatedAt = Date()
             errorMessage = nil
+            persistCacheSnapshot()
         } catch {
             guard !Task.isCancelled, loadGeneration == generation else { return }
             errorMessage = error.localizedDescription
@@ -1159,3 +1077,480 @@ private struct TimeRangePickerStyle: ViewModifier {
         }
     }
 }
+
+private struct ConditionalDashboardNavigationChrome: ViewModifier {
+    let isEnabled: Bool
+    let summary: DashboardSummary
+    let serverID: UUID?
+    let isLoading: Bool
+    let onRefresh: () -> Void
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.modifier(
+                DashboardNavigationChrome(
+                    summary: summary,
+                    serverID: serverID,
+                    isLoading: isLoading,
+                    onRefresh: onRefresh,
+                    titleMenuDashboards: [],
+                    onSelectDashboard: nil
+                )
+            )
+        } else {
+            content
+        }
+    }
+}
+
+private struct DashboardNavigationChrome: ViewModifier {
+    let summary: DashboardSummary
+    let serverID: UUID?
+    let isLoading: Bool
+    let onRefresh: () -> Void
+    let titleMenuDashboards: [DashboardSummary]
+    let onSelectDashboard: ((DashboardSummary) -> Void)?
+
+    @Environment(AppState.self) private var appState
+    @Environment(PurchaseManager.self) private var purchases
+    @Environment(\.girafanaUsesTabBar) private var usesTabBar
+
+    /// The toolbar follows the app's layout, not the width: beside the sidebar it has Pin to
+    /// Sidebar and the separate controls; under the tab bar one menu.
+    private var usesSidebarLayout: Bool {
+        #if os(iOS)
+        return !usesTabBar
+        #else
+        return true
+        #endif
+    }
+
+    private var effectiveServerID: UUID? {
+        serverID ?? appState.activeServerID
+    }
+
+    private var targetServer: ServerProfile? {
+        if let id = effectiveServerID {
+            return appState.servers.first(where: { $0.id == id })
+        }
+        return appState.activeServer
+    }
+
+    private var isPinnedToSidebar: Bool {
+        appState.isDashboardPinned(uid: summary.uid, serverID: effectiveServerID)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .navigationTitle(summary.title)
+            #if os(macOS)
+            .navigationSubtitle(
+                (serverID != nil && appState.hasMultipleServers)
+                    ? (targetServer?.displayName ?? "")
+                    : ""
+            )
+            #endif
+            .girafanaInlineTitle()
+            .girafanaHideCompactTabBar(isCompact: !usesSidebarLayout)
+            #if os(iOS)
+            .modifier(
+                DashboardTitleMenuModifier(
+                    dashboards: titleMenuDashboards,
+                    favorites: appState.favorites,
+                    activeUID: summary.uid,
+                    onSelect: onSelectDashboard
+                )
+            )
+            #endif
+            #if !os(tvOS)
+            .toolbar {
+                if usesSidebarLayout {
+                    ToolbarItemGroup(placement: .girafanaTrailing) {
+                        Button {
+                            appState.togglePinDashboard(summary, serverID: effectiveServerID)
+                        } label: {
+                            Label(
+                                isPinnedToSidebar ? "Unpin from Sidebar" : "Pin to Sidebar",
+                                systemImage: isPinnedToSidebar ? "pin.fill" : "pin"
+                            )
+                            .foregroundStyle(isPinnedToSidebar ? Color.accentColor : .primary)
+                        }
+                        .help(isPinnedToSidebar ? "Unpin dashboard from sidebar" : "Pin dashboard to sidebar")
+
+                        Menu {
+                            displayOptionsMenuContent
+                        } label: {
+                            Label("Display Options", systemImage: "textformat.size")
+                        }
+                        .help("Display size, density, columns, and theme")
+
+                        Button(action: toggleRotationHere) {
+                            Label(
+                                appState.isRotating ? "Stop Rotation" : "Start Rotation",
+                                systemImage: appState.isRotating ? "stop.circle.fill" : "play.rectangle"
+                            )
+                            .foregroundStyle(appState.isRotating ? Color.accentColor : .primary)
+                        }
+                        .help(appState.isRotating ? "Stop automatic rotation" : "Start automatic dashboard rotation")
+                    }
+                } else {
+                    // iPhone: one menu, so the dashboard's title keeps the room it needs.
+                    ToolbarItem(placement: .girafanaTrailing) {
+                        Menu {
+                            Button(action: toggleRotationHere) {
+                                Label(
+                                    appState.isRotating ? "Stop Rotation" : "Start Rotation",
+                                    systemImage: appState.isRotating ? "stop.circle" : "play.rectangle"
+                                )
+                            }
+                            Divider()
+                            displayOptionsMenuContent
+                        } label: {
+                            Label("Dashboard Options", systemImage: "ellipsis")
+                        }
+                    }
+                }
+
+                #if os(macOS)
+                if #available(macOS 26.0, *) {
+                    ToolbarSpacer(.fixed, placement: .girafanaTrailing)
+                }
+
+                ToolbarItem(placement: .girafanaTrailing) {
+                    GirafanaRefreshButton(isLoading: isLoading, restartsWhileLoading: true, help: "Refresh dashboard") {
+                        onRefresh()
+                    }
+                }
+                #endif
+            }
+            #endif
+    }
+
+    private func toggleRotationHere() {
+        if appState.isRotating || appState.canUseWallboardRotation(isPro: purchases.isPro) {
+            if !appState.isRotating, let sid = effectiveServerID, sid != appState.activeServerID {
+                Task {
+                    await appState.switchServer(to: sid, pendingDashboardUID: summary.uid)
+                    appState.startRotation()
+                }
+            } else {
+                if !appState.isRotating {
+                    appState.activeDashboardUID = summary.uid
+                }
+                appState.toggleRotation()
+            }
+        } else {
+            appState.presentPaywall(for: .wallboardRotation)
+        }
+    }
+
+    @ViewBuilder
+    private var displayOptionsMenuContent: some View {
+        Menu("Text Size (\(appState.displayPrefs.scale.rawValue))") {
+            ForEach(DisplayScale.allCases) { scale in
+                Button {
+                    var prefs = appState.displayPrefs
+                    prefs.scale = scale
+                    appState.updateDisplayPreferences(prefs)
+                } label: {
+                    HStack {
+                        Text(scale.rawValue)
+                        if appState.displayPrefs.scale == scale { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        }
+
+        Menu("Density (\(appState.displayPrefs.density.rawValue))") {
+            ForEach(DashboardDensity.allCases) { density in
+                Button {
+                    var prefs = appState.displayPrefs
+                    prefs.density = density
+                    appState.updateDisplayPreferences(prefs)
+                } label: {
+                    HStack {
+                        Text(density.rawValue)
+                        if appState.displayPrefs.density == density { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        }
+
+        Menu("Columns (\(appState.displayPrefs.columns.rawValue))") {
+            ForEach(ColumnOverride.allCases) { col in
+                Button {
+                    var prefs = appState.displayPrefs
+                    prefs.columns = col
+                    appState.updateDisplayPreferences(prefs)
+                } label: {
+                    HStack {
+                        Text(col.rawValue)
+                        if appState.displayPrefs.columns == col { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        }
+
+        Menu("Appearance (\(appState.displayPrefs.appearance.rawValue))") {
+            ForEach(AppearanceMode.allCases) { mode in
+                Button {
+                    var prefs = appState.displayPrefs
+                    prefs.appearance = mode
+                    appState.updateDisplayPreferences(prefs)
+                } label: {
+                    HStack {
+                        Text(mode.rawValue)
+                        if appState.displayPrefs.appearance == mode { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        }
+
+        Divider()
+
+        Toggle("Stat Sparklines", isOn: Binding(
+            get: { appState.displayPrefs.showStatSparklines },
+            set: { newVal in
+                var prefs = appState.displayPrefs
+                prefs.showStatSparklines = newVal
+                appState.updateDisplayPreferences(prefs)
+            }
+        ))
+
+        if appState.hasCustomizedDashboardLayout(for: summary.uid, serverID: effectiveServerID) {
+            Divider()
+            Button(role: .destructive) {
+                appState.resetDashboardLayout(for: summary.uid, serverID: effectiveServerID)
+            } label: {
+                Label("Reset Dashboard Layout", systemImage: "arrow.counterclockwise")
+            }
+        }
+    }
+}
+
+#if os(iOS)
+private struct DashboardTitleMenuModifier: ViewModifier {
+    let dashboards: [DashboardSummary]
+    let favorites: Set<String>
+    let activeUID: String
+    let onSelect: ((DashboardSummary) -> Void)?
+
+    private var favoriteDashboards: [DashboardSummary] {
+        dashboards.filter { favorites.contains($0.uid) }
+    }
+
+    private var otherDashboards: [DashboardSummary] {
+        dashboards.filter { !favorites.contains($0.uid) }
+    }
+
+    func body(content: Content) -> some View {
+        if dashboards.count > 1, let onSelect {
+            content.toolbarTitleMenu {
+                let favs = favoriteDashboards
+                let others = otherDashboards
+                if !favs.isEmpty {
+                    Section("Favorites") {
+                        ForEach(favs) { dash in
+                            menuButton(for: dash, onSelect: onSelect)
+                        }
+                    }
+                }
+                if !others.isEmpty {
+                    if !favs.isEmpty {
+                        Section("All Dashboards") {
+                            ForEach(others) { dash in
+                                menuButton(for: dash, onSelect: onSelect)
+                            }
+                        }
+                    } else {
+                        ForEach(others) { dash in
+                            menuButton(for: dash, onSelect: onSelect)
+                        }
+                    }
+                }
+            }
+        } else {
+            content
+        }
+    }
+
+    private func menuButton(for dash: DashboardSummary, onSelect: @escaping (DashboardSummary) -> Void) -> some View {
+        Button {
+            onSelect(dash)
+        } label: {
+            HStack {
+                Text(dash.title)
+                if dash.uid == activeUID {
+                    Image(systemName: "checkmark")
+                }
+            }
+        }
+    }
+}
+
+/// Horizontal dashboard pager for iPhone and iPad: swipes between dashboards in list order
+/// (favorites first, then the rest) and offers a title-bar menu to jump straight to any dashboard.
+/// Only the visible dashboard queries Grafana; recently visited dashboards stay cached in memory.
+struct DashboardPagerView: View {
+    let initialSummary: DashboardSummary
+    @Environment(AppState.self) private var appState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var scrolledUID: String?
+    /// Last settled UID, so selection haptics fire on real page turns and not on initial appear.
+    @State private var settledUID: String?
+    @State private var selectionFeedbackCount = 0
+
+    init(initialSummary: DashboardSummary) {
+        self.initialSummary = initialSummary
+        _scrolledUID = State(initialValue: initialSummary.uid)
+        _settledUID = State(initialValue: initialSummary.uid)
+    }
+
+    private var pages: [DashboardSummary] {
+        let ordered = appState.orderedDashboards
+        if !ordered.isEmpty {
+            return ordered
+        }
+        return [initialSummary]
+    }
+
+    private var activeSummary: DashboardSummary {
+        if let uid = scrolledUID, let match = pages.first(where: { $0.uid == uid }) {
+            return match
+        }
+        if let uid = appState.activeDashboardUID, let match = pages.first(where: { $0.uid == uid }) {
+            return match
+        }
+        return pages.first(where: { $0.uid == initialSummary.uid }) ?? pages.first ?? initialSummary
+    }
+
+    private var activeIndex: Int? {
+        pages.firstIndex(where: { $0.uid == activeSummary.uid })
+    }
+
+    var body: some View {
+        let currentPages = pages
+        let currentActive = activeSummary
+        let currentIndex = activeIndex
+
+        ScrollView(.horizontal) {
+            LazyHStack(spacing: 0) {
+                ForEach(currentPages, id: \.uid) { dash in
+                    DashboardDetailView(
+                        summary: dash,
+                        serverID: appState.activeServerID,
+                        isActive: dash.uid == currentActive.uid,
+                        showsNavigationChrome: false,
+                        initialSnapshot: appState.cachedDashboard(for: dash.uid, serverID: appState.activeServerID)
+                    )
+                    .containerRelativeFrame(.horizontal)
+                    .id(dash.uid)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollIndicators(.hidden)
+        .scrollTargetBehavior(.paging)
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .scrollDisabled(currentPages.count <= 1)
+        .scrollPosition(id: $scrolledUID)
+        .id(appState.activeServerID)
+        .background(Color.girafanaGroupedBackground)
+        .modifier(
+            DashboardNavigationChrome(
+                summary: currentActive,
+                serverID: appState.activeServerID,
+                isLoading: false,
+                onRefresh: {},
+                titleMenuDashboards: currentPages,
+                onSelectDashboard: selectDashboard(_:)
+            )
+        )
+        .sensoryFeedback(.selection, trigger: selectionFeedbackCount)
+        .accessibilityAction(named: "Previous Dashboard") {
+            if let idx = currentIndex, idx > 0 {
+                selectDashboard(currentPages[idx - 1])
+            }
+        }
+        .accessibilityAction(named: "Next Dashboard") {
+            if let idx = currentIndex, idx + 1 < currentPages.count {
+                selectDashboard(currentPages[idx + 1])
+            }
+        }
+        .onAppear {
+            let targetUID = currentActive.uid
+            if scrolledUID != targetUID {
+                scrolledUID = targetUID
+            }
+            settledUID = targetUID
+            if appState.activeDashboardUID != targetUID {
+                appState.activeDashboardUID = targetUID
+            }
+            appState.setLastSelectedDashboardUID(targetUID)
+        }
+        .onChange(of: scrolledUID) { _, newUID in
+            guard let uid = newUID, currentPages.contains(where: { $0.uid == uid }) else { return }
+            let changed = settledUID != nil && settledUID != uid
+            settledUID = uid
+            if appState.activeDashboardUID != uid {
+                appState.activeDashboardUID = uid
+                appState.setLastSelectedDashboardUID(uid)
+                if appState.isRotating {
+                    appState.rotationSecondsRemaining = appState.rotationPrefs.interval.rawValue
+                }
+            }
+            if changed {
+                selectionFeedbackCount += 1
+            }
+        }
+        .onChange(of: appState.activeDashboardUID) { _, newUID in
+            guard let uid = newUID,
+                  uid != scrolledUID,
+                  pages.contains(where: { $0.uid == uid })
+            else { return }
+            jump(to: uid)
+        }
+        .onChange(of: appState.activeServerID) { _, _ in
+            scrolledUID = nil
+            settledUID = nil
+        }
+        .onChange(of: currentPages.map(\.uid)) { _, newUIDs in
+            guard !newUIDs.isEmpty else { return }
+            if let uid = scrolledUID, newUIDs.contains(uid) {
+                return
+            }
+            let targetUID = activeSummary.uid
+            settledUID = targetUID
+            scrolledUID = targetUID
+        }
+    }
+
+    private func selectDashboard(_ dash: DashboardSummary) {
+        guard dash.uid != activeSummary.uid else { return }
+        appState.activeDashboardUID = dash.uid
+        appState.setLastSelectedDashboardUID(dash.uid)
+        if appState.isRotating {
+            appState.rotationSecondsRemaining = appState.rotationPrefs.interval.rawValue
+        }
+        jump(to: dash.uid)
+    }
+
+    private func jump(to targetUID: String) {
+        let currentIndex = scrolledUID.flatMap { id in pages.firstIndex(where: { $0.uid == id }) }
+        let targetIndex = pages.firstIndex(where: { $0.uid == targetUID })
+        let isAdjacent: Bool = {
+            guard let currentIndex, let targetIndex else { return false }
+            return abs(targetIndex - currentIndex) == 1
+        }()
+        settledUID = targetUID
+        if isAdjacent && !reduceMotion {
+            withAnimation(.snappy(duration: 0.28)) {
+                scrolledUID = targetUID
+            }
+        } else {
+            scrolledUID = targetUID
+        }
+    }
+}
+#endif
