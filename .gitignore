@@ -1,0 +1,24 @@
+.DS_Store
+
+# Xcode / XcodeGen generated & user state
+Girafana.xcodeproj/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+
+# Build outputs
+build/
+build-*/
+.build/
+.swiftpm/
+*.xcarchive
+*.ipa
+*.dmg
+*.app
+*.dSYM
+*.dSYM.zip
+
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

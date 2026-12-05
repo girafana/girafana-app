@@ -1,0 +1,309 @@
+name: Girafana
+options:
+  bundleIdPrefix: app.girafana
+  deploymentTarget:
+    iOS: "18.0"
+    macOS: "15.0"
+    tvOS: "18.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  defaultConfig: Debug
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEVELOPMENT_TEAM: LHN9WL2AN9
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  Girafana:
+    type: application
+    platform: iOS
+    sources:
+      - path: Shared
+      - path: Girafana
+        excludes:
+          - Girafana.storekit
+      - path: Girafana/Girafana.storekit
+        buildPhase: none
+    scheme:
+      testTargets:
+        - GirafanaTests
+      storeKitConfiguration: Girafana/Girafana.storekit
+    entitlements:
+      path: Girafana/Girafana.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.girafana
+        com.apple.developer.ubiquity-kvstore-identifier: $(TeamIdentifierPrefix)app.girafana
+        # Instant Push through the relay (girafana-relay). Xcode sets "production" on export.
+        aps-environment: development
+        com.apple.developer.usernotifications.time-sensitive: true
+        # Once Apple grants Critical Alerts: uncomment, and set GirafanaCriticalAlerts to true below.
+        # com.apple.developer.usernotifications.critical-alerts: true
+    info:
+      path: Girafana/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Only Apple's own encryption (HTTPS, CryptoKit): exempt, so no export question per build.
+        ITSAppUsesNonExemptEncryption: false
+        CFBundleDisplayName: Girafana
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIBackgroundModes:
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - app.girafana.alertcheck
+        GirafanaCriticalAlerts: false
+        CFBundleURLTypes:
+          - CFBundleURLName: app.girafana
+            CFBundleURLSchemes:
+              - girafana
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        # Signing in on an Apple TV: Girafana scans the code it shows (the camera), finds it on the
+        # local network (Bonjour) and confirms it's you first (Face ID). Scanned with the Camera
+        # app, the code's girafana://tv-pair link only opens that scanner.
+        NSBonjourServices:
+          - _girafana-tv._tcp
+        NSLocalNetworkUsageDescription: Girafana connects to Grafana servers on your local network and can send sign-in details to your Apple TV.
+        NSFaceIDUsageDescription: Girafana uses Face ID to confirm it’s you before sending sign-in details to your Apple TV.
+        NSCameraUsageDescription: Girafana uses the camera to scan the sign-in code on your Apple TV.
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_BUNDLE_IDENTIFIER: app.girafana
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    dependencies:
+      - target: GirafanaWidget
+        embed: true
+      - target: GirafanaNotifications
+        embed: true
+
+  # Opens sealed alerts from a relay the user runs, adds server names and notes what each relay
+  # push showed (Girafana/PushRelay/RelayPushContent.swift). Shares the Keychain group with the app.
+  GirafanaNotifications:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Shared
+      - path: GirafanaNotifications
+      - path: Girafana/PushRelay/RelayPushContent.swift
+      # The shared code reads UserDefaults, which needs a declared reason in every bundle.
+      - path: Girafana/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    entitlements:
+      path: GirafanaNotifications/GirafanaNotifications.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.girafana
+    info:
+      path: GirafanaNotifications/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: Girafana Notifications
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_BUNDLE_IDENTIFIER: app.girafana.notifications
+        SKIP_INSTALL: YES
+
+  GirafanaMacNotifications:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Shared
+      - path: GirafanaNotifications/NotificationService.swift
+      - path: Girafana/PushRelay/RelayPushContent.swift
+      - path: Girafana/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    entitlements:
+      path: GirafanaMacNotifications/GirafanaMacNotifications.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.girafana
+    info:
+      path: GirafanaMacNotifications/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: Girafana Notifications
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+    settings:
+      base:
+        PRODUCT_NAME: GirafanaNotifications
+        PRODUCT_BUNDLE_IDENTIFIER: app.girafana.notifications
+        SKIP_INSTALL: YES
+
+  GirafanaWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Shared
+      - path: GirafanaWidget
+      - path: Girafana/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    entitlements:
+      path: GirafanaWidget/GirafanaWidget.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.girafana
+    info:
+      path: GirafanaWidget/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: Girafana Widgets
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_BUNDLE_IDENTIFIER: app.girafana.widget
+        SKIP_INSTALL: YES
+
+  GirafanaMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Shared
+      - path: Girafana
+        excludes:
+          - Info.plist
+          - Girafana.entitlements
+          - Girafana.storekit
+    scheme:
+      storeKitConfiguration: Girafana/Girafana.storekit
+    info:
+      path: GirafanaMac/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Only Apple's own encryption (HTTPS, CryptoKit): exempt, so no export question per build.
+        ITSAppUsesNonExemptEncryption: false
+        CFBundleDisplayName: Girafana
+        LSApplicationCategoryType: public.app-category.developer-tools
+        GirafanaCriticalAlerts: false
+        CFBundleURLTypes:
+          - CFBundleURLName: app.girafana
+            CFBundleURLSchemes:
+              - girafana
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    entitlements:
+      path: GirafanaMac/GirafanaMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.files.user-selected.read-only: true
+        com.apple.security.network.client: true
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.girafana
+        com.apple.developer.ubiquity-kvstore-identifier: $(TeamIdentifierPrefix)app.girafana
+        com.apple.developer.aps-environment: development
+        com.apple.developer.usernotifications.time-sensitive: true
+        # com.apple.developer.usernotifications.critical-alerts: true
+    settings:
+      base:
+        PRODUCT_NAME: Girafana
+        PRODUCT_BUNDLE_IDENTIFIER: app.girafana
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        COMBINE_HIDPI_IMAGES: YES
+    dependencies:
+      - target: GirafanaMacNotifications
+        embed: true
+
+  # Apple TV wallboard: dashboards full screen, automatic rotation, and the firing alerts.
+  # Servers arrive through iCloud sync from the iPhone, iPad or Mac app. It reuses the dashboard
+  # renderer and AppState; notifications, push relay, logs and server setup stay on the other apps.
+  GirafanaTV:
+    type: application
+    platform: tvOS
+    sources:
+      - path: Shared
+      - path: GirafanaTV
+        excludes:
+          - Info.plist
+          - GirafanaTV.entitlements
+      - path: Girafana/AppState.swift
+      - path: Girafana/TVPairing/TVPhoneSignIn.swift
+      - path: Girafana/GirafanaSystem.swift
+      - path: Girafana/Components/PanelCards.swift
+      - path: Girafana/Store/PurchaseManager.swift
+      - path: Girafana/Views/DashboardDetailView.swift
+      - path: Girafana/Views/PaywallView.swift
+      - path: Girafana/PrivacyInfo.xcprivacy
+    scheme:
+      storeKitConfiguration: Girafana/Girafana.storekit
+    info:
+      path: GirafanaTV/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: Girafana
+        UILaunchScreen: {}
+        UIUserInterfaceStyle: Automatic
+        # Only encryption from the OS (HTTPS, the Keychain, CryptoKit for signing in with an
+        # iPhone): exempt, so no export questions per build.
+        ITSAppUsesNonExemptEncryption: false
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSBonjourServices:
+          - _girafana-tv._tcp
+        NSLocalNetworkUsageDescription: Girafana connects to Grafana servers on your local network and can receive sign-in details from your iPhone.
+    entitlements:
+      path: GirafanaTV/GirafanaTV.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)app.girafana
+        com.apple.developer.ubiquity-kvstore-identifier: $(TeamIdentifierPrefix)app.girafana
+    settings:
+      base:
+        PRODUCT_NAME: Girafana
+        PRODUCT_BUNDLE_IDENTIFIER: app.girafana
+        TARGETED_DEVICE_FAMILY: "3"
+        ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+
+  GirafanaTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: GirafanaTests
+      - path: Girafana/Girafana.storekit
+        buildPhase: resources
+    dependencies:
+      - target: Girafana
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_BUNDLE_IDENTIFIER: app.girafana.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Girafana.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Girafana"
+        BUNDLE_LOADER: "$(TEST_HOST)"

@@ -1,0 +1,413 @@
+import SwiftUI
+
+struct PaywallView: View {
+    let highlightedFeature: ProFeature?
+
+    @Environment(PurchaseManager.self) private var purchases
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedPlan: ProProductID = .lifetime
+    @State private var showingPrivacySheet = false
+    @State private var statusBanner: String?
+    @State private var isSubmittingPurchase = false
+
+    init(highlightedFeature: ProFeature? = nil) {
+        self.highlightedFeature = highlightedFeature
+    }
+
+    private let orderedPlans: [ProProductID] = [.lifetime, .annual]
+
+    private var isPurchaseInFlight: Bool {
+        isSubmittingPurchase || purchases.isPurchasing
+    }
+
+    private var isBusy: Bool {
+        isPurchaseInFlight || purchases.isRestoring
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 22) {
+                    headerSection
+
+                    if let highlightedFeature {
+                        highlightedCallout(highlightedFeature)
+                    }
+
+                    featureListSection
+
+                    planPickerSection
+
+                    ctaSection
+
+                    legalFooterSection
+                }
+                .frame(maxWidth: 500)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+            }
+            .background(Color.girafanaGroupedBackground)
+            .navigationTitle("Girafana Pro")
+            .girafanaInlineTitle()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                        .disabled(isPurchaseInFlight)
+                }
+            }
+            .onAppear {
+                if !isBusy {
+                    purchases.errorMessage = nil
+                }
+            }
+            .task {
+                await purchases.loadProducts()
+            }
+            .interactiveDismissDisabled(isPurchaseInFlight)
+            .sheet(isPresented: $showingPrivacySheet) {
+                PrivacyPromiseSheet()
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 520, minHeight: 680)
+        #endif
+    }
+
+    private var headerSection: some View {
+        VStack(spacing: 12) {
+            Image("GiraffeMascot")
+                .resizable()
+                .scaledToFill()
+                .frame(width: 74, height: 74)
+                .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+                .shadow(color: Color.accentColor.opacity(0.25), radius: 14, y: 6)
+
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("Girafana Pro")
+                        .font(.system(.title, design: .rounded, weight: .bold))
+                    Text("UNIVERSAL")
+                        .font(.system(.caption2, design: .rounded, weight: .bold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                        // Primary text: accent text on its own light tint is under 4.5:1.
+                        .foregroundStyle(Color.primary)
+                }
+
+                Text("One purchase covers iPhone, iPad, Mac, Apple TV, and widgets. Built for self-hosted Grafana OSS with zero cloud middleman.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func highlightedCallout(_ feature: ProFeature) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: feature.systemImage)
+                .font(.headline)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 28, height: 28)
+                .background(Color.accentColor.opacity(0.14), in: .girafanaTile)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(feature.title)
+                    .font(.subheadline.weight(.semibold))
+                Text(feature.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .girafanaCard(tint: .accentColor)
+    }
+
+    private var featureListSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(ProFeature.allCases.enumerated()), id: \.element.id) { idx, feature in
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: feature.systemImage)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 24, height: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(feature.title)
+                            .font(.subheadline.weight(.semibold))
+                        Text(feature.summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+
+                if idx < ProFeature.allCases.count - 1 {
+                    Divider().padding(.leading, 50)
+                }
+            }
+        }
+        .girafanaCard()
+    }
+
+    private var planPickerSection: some View {
+        VStack(spacing: 10) {
+            ForEach(orderedPlans) { plan in
+                let isSelected = (selectedPlan == plan)
+                Button {
+                    selectedPlan = plan
+                    purchases.errorMessage = nil
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.5))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(plan.displayName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                if let badge = plan.badge {
+                                    Text(badge)
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            (plan == .lifetime ? Color.accentColor : SemanticColor.green.swiftUIColor).opacity(0.16),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(Color.primary)
+                                }
+                            }
+                            Text(plan.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 6)
+
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text(purchases.displayPrice(for: plan))
+                                .font(.headline.monospacedDigit())
+                                .foregroundStyle(.primary)
+                            Text(plan.periodSuffix)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 13)
+                    .girafanaCard()
+                    .overlay(
+                        RoundedRectangle.girafanaCard
+                            .strokeBorder(
+                                isSelected ? Color.accentColor : Color.secondary.opacity(0.18),
+                                lineWidth: isSelected ? 2 : 1
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusy)
+                .opacity(isBusy && !isSelected ? 0.6 : 1.0)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+    }
+
+    private var ctaSection: some View {
+        VStack(spacing: 10) {
+            if let message = purchases.errorMessage ?? statusBanner {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(purchases.errorMessage != nil ? .red : SemanticColor.green.swiftUIColor)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 8)
+            }
+
+            if purchases.isPro {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundStyle(SemanticColor.green.swiftUIColor)
+                    Text("Active: \(purchases.entitlement.statusSummary)")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .girafanaCard(tint: SemanticColor.green.swiftUIColor)
+            } else {
+                Button {
+                    guard !isBusy else { return }
+                    isSubmittingPurchase = true
+                    statusBanner = nil
+                    Task {
+                        defer { isSubmittingPurchase = false }
+                        await handlePurchase()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if isPurchaseInFlight {
+                            GirafanaSpinner(size: 14, lineWidth: 2, tint: .white)
+                            Text("Processing…")
+                                .fontWeight(.semibold)
+                        } else {
+                            Text(ctaTitle)
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .girafanaAccentFill()
+                .controlSize(.large)
+                .disabled(isBusy)
+                .allowsHitTesting(!isBusy)
+            }
+
+            Button {
+                Task {
+                    let restored = await purchases.restorePurchases()
+                    if restored {
+                        statusBanner = "Girafana Pro restored!"
+                    }
+                }
+            } label: {
+                if purchases.isRestoring {
+                    GirafanaSpinner(size: 14, lineWidth: 2)
+                } else {
+                    Text("Restore Purchases")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusy)
+            .padding(.top, 2)
+        }
+    }
+
+    private var ctaTitle: String {
+        let price = purchases.displayPrice(for: selectedPlan)
+        switch selectedPlan {
+        case .lifetime:
+            return "Unlock Lifetime · \(price)"
+        case .annual:
+            return "Start 7-Day Free Trial · \(price)/yr"
+        }
+    }
+
+    private var legalFooterSection: some View {
+        VStack(spacing: 8) {
+            Text(
+                selectedPlan == .lifetime
+                    ? "One-time Apple App Store purchase shared across your iPhone, iPad, and Mac via your Apple Account. Family Sharing supported."
+                    : "Subscriptions renew automatically unless canceled at least 24 hours before the end of the current period. Manage or cancel anytime in your Apple Account Settings."
+            )
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+
+            HStack(spacing: 14) {
+                Button("Privacy Promise") {
+                    showingPrivacySheet = true
+                }
+                .buttonStyle(.plain)
+
+                Text("·").foregroundStyle(.tertiary)
+
+                Link("Terms of Use", destination: URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!)
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+        }
+        .padding(.top, 2)
+    }
+
+    private func handlePurchase() async {
+        statusBanner = nil
+        let outcome = await purchases.purchase(selectedPlan)
+        if outcome == .purchased {
+            dismiss()
+        }
+    }
+}
+
+// MARK: - In-App Privacy Promise & Non-Affiliation Sheet
+
+struct PrivacyPromiseSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Zero Telemetry, Zero Cloud Middleman") {
+                    privacyRow(
+                        icon: "network",
+                        title: "Direct Connections Only",
+                        detail: "Girafana communicates solely with the Grafana server URLs you configure—over LAN, Tailscale, WireGuard, or HTTPS."
+                    )
+                    privacyRow(
+                        icon: "key.fill",
+                        title: "Apple Keychain & Optional iCloud Sync",
+                        detail: "Service Account tokens, Basic Auth passwords, and custom reverse-proxy headers are stored in Apple Keychain. When iCloud Sync is enabled, secrets sync exclusively via end-to-end encrypted Apple iCloud Keychain and connections via your private iCloud container—never through third-party servers."
+                    )
+                    privacyRow(
+                        icon: "eye.slash.fill",
+                        title: "No Analytics or Tracking",
+                        detail: "Girafana contains zero third-party analytics, crash-reporting SDKs, or advertising identifiers."
+                    )
+                    privacyRow(
+                        icon: "creditcard.fill",
+                        title: "App Store Billing",
+                        detail: "Pro purchases are processed privately by Apple StoreKit. Girafana never sees your payment details."
+                    )
+                }
+
+                Section("Trademark & Independence") {
+                    Text("Girafana is an independent client for Grafana® OSS. Not affiliated with, endorsed by, or sponsored by Grafana Labs. Grafana® is a registered trademark of Raintank, Inc. d/b/a Grafana Labs.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    Link(destination: URL(string: "https://girafana.app/privacy")!) {
+                        Label("Online Privacy Policy (girafana.app)", systemImage: "safari")
+                    }
+                }
+            }
+            .navigationTitle("Privacy & Legal")
+            .girafanaInlineTitle()
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 460, minHeight: 460)
+        #endif
+    }
+
+    private func privacyRow(icon: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 22)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}

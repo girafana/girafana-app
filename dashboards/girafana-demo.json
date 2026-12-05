@@ -1,0 +1,687 @@
+{
+  "uid": "girafana-demo",
+  "title": "Orbit Cloud \u00b7 Production",
+  "tags": [
+    "demo",
+    "orbit",
+    "production"
+  ],
+  "schemaVersion": 39,
+  "refresh": "1m",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Overview",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Users",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT gs AS \"time\",\n                       round((17200 + 1850 * (0.5 + 0.5 * sin(extract(epoch from gs)/2600.0)))::numeric, 0)::double precision AS \"Users\"\n                FROM generate_series(now() - interval '6 hours', now(), interval '15 minutes') gs",
+          "rawQuery": true,
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Requests / sec",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 4,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT gs AS \"time\",\n                       round((2520 + 460 * sin(extract(epoch from gs)/2200.0 + 0.6))::numeric, 0)::double precision AS \"RPS\"\n                FROM generate_series(now() - interval '6 hours', now(), interval '15 minutes') gs",
+          "rawQuery": true,
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "P95 Latency",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 120
+              },
+              {
+                "color": "red",
+                "value": 250
+              }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT gs AS \"time\",\n                       round((44 + 9 * sin(extract(epoch from gs)/1800.0))::numeric, 0)::double precision AS \"Latency\"\n                FROM generate_series(now() - interval '6 hours', now(), interval '15 minutes') gs",
+          "rawQuery": true,
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Error Rate",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.5
+              },
+              {
+                "color": "red",
+                "value": 1.5
+              }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT 0.04::double precision AS \"Errors\"",
+          "rawQuery": true,
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Availability (30d)",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 99.5
+              },
+              {
+                "color": "green",
+                "value": 99.9
+              }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT 99.98::double precision AS \"SLA\"",
+          "rawQuery": true,
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Queue Depth",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 20,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 15
+              },
+              {
+                "color": "red",
+                "value": 60
+              }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT 22::double precision AS \"Queued\"",
+          "rawQuery": true,
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "row",
+      "title": "Fleet & Utilization",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 11,
+      "type": "stat",
+      "title": "Edge Regions",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 12,
+        "h": 6
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "1": {
+                  "text": "Healthy",
+                  "color": "green"
+                },
+                "2": {
+                  "text": "Degraded",
+                  "color": "orange"
+                },
+                "0": {
+                  "text": "Down",
+                  "color": "red"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT region, status::double precision AS value FROM (VALUES\n                    ('eu-central-1', 1),\n                    ('eu-west-1', 1),\n                    ('us-east-1', 1),\n                    ('us-west-2', 2),\n                    ('ap-southeast-1', 1)\n                ) AS t(region, status)",
+          "rawQuery": true,
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "gauge",
+      "title": "Cluster Utilization",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 6,
+        "w": 12,
+        "h": 6
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 0,
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 70
+              },
+              {
+                "color": "red",
+                "value": 85
+              }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT metric, pct::double precision AS value FROM (VALUES\n    ('CPU', 38),\n    ('Memory', 64),\n    ('Disk', 76)\n) AS t(metric, pct)",
+          "rawQuery": true,
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "bargauge",
+      "title": "Service Quotas",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 12,
+        "h": 6
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 0,
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 75
+              },
+              {
+                "color": "red",
+                "value": 90
+              }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT service, pct::double precision AS value FROM (VALUES\n                    ('API Gateway', 71),\n                    ('Edge Cache', 84),\n                    ('Postgres Pool', 49),\n                    ('Object Storage', 58),\n                    ('Worker Fleet', 32)\n                ) AS t(service, pct)",
+          "rawQuery": true,
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "row",
+      "title": "Traffic & Latency",
+      "gridPos": {
+        "x": 0,
+        "y": 18,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "HTTP Throughput by Region",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 19,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT gs AS \"time\",\n                       round((1020 + 260 * sin(extract(epoch from gs)/2600.0) + 55 * cos(extract(epoch from gs)/600.0))::numeric, 0)::double precision AS \"eu-central-1\",\n                       round((710 + 180 * sin(extract(epoch from gs)/2600.0 + 0.8))::numeric, 0)::double precision AS \"eu-west-1\",\n                       round((840 + 220 * sin(extract(epoch from gs)/2600.0 + 1.9))::numeric, 0)::double precision AS \"us-east-1\",\n                       round((290 + 90 * sin(extract(epoch from gs)/2600.0 + 3.1))::numeric, 0)::double precision AS \"ap-southeast-1\"\n                FROM generate_series(now() - interval '6 hours', now(), interval '5 minutes') gs",
+          "rawQuery": true,
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "API Latency Percentiles",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 19,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT gs AS \"time\",\n                       round((18 + 4 * sin(extract(epoch from gs)/2000.0))::numeric, 1)::double precision AS \"P50\",\n                       round((46 + 11 * sin(extract(epoch from gs)/2000.0 + 0.5))::numeric, 1)::double precision AS \"P95\",\n                       round((92 + 28 * sin(extract(epoch from gs)/1700.0 + 1.1) + CASE WHEN extract(minute from gs)::int = 30 THEN 34 ELSE 0 END)::numeric, 1)::double precision AS \"P99\"\n                FROM generate_series(now() - interval '6 hours', now(), interval '5 minutes') gs",
+          "rawQuery": true,
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "piechart",
+      "title": "Traffic by Platform",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 12,
+        "w": 12,
+        "h": 6
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 0
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT platform, rps::double precision AS value FROM (VALUES\n                    ('iOS', 1480),\n                    ('Web', 690),\n                    ('macOS', 395),\n                    ('iPadOS', 275)\n                ) AS t(platform, rps)",
+          "rawQuery": true,
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Jobs Processed / 5m",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 26,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "bars"
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT gs AS \"time\",\n            round((85 + 32 * abs(sin(extract(epoch from gs)/2000.0)))::numeric, 0)::double precision AS \"media\",\n            round((42 + 18 * abs(cos(extract(epoch from gs)/1500.0)))::numeric, 0)::double precision AS \"sync\",\n            round((24 + 12 * abs(sin(extract(epoch from gs)/1100.0 + 0.9)))::numeric, 0)::double precision AS \"notify\"\n        FROM generate_series(now() - interval '6 hours', now(), interval '15 minutes') gs",
+          "rawQuery": true,
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "row",
+      "title": "Services & Recent Events",
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 31,
+      "type": "table",
+      "title": "Core Services",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 27,
+        "w": 24,
+        "h": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT * FROM (VALUES\n                    ('api-gateway',   'eu-central-1', '28 ms', 1420, 'Healthy'),\n                    ('auth-edge',     'eu-west-1',    '19 ms',  860, 'Healthy'),\n                    ('sync-engine',   'us-east-1',    '44 ms',  640, 'Healthy'),\n                    ('media-worker',  'us-west-2',    '112 ms', 290, 'Degraded'),\n                    ('billing-hooks', 'eu-central-1', '36 ms',  110, 'Healthy')\n                ) AS t(\"Service\", \"Region\", \"P95\", \"RPS\", \"Status\")",
+          "rawQuery": true,
+          "format": "table"
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "type": "logs",
+      "title": "Recent Production Events",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "dashboard-db"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 33,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "dashboard-db"
+          },
+          "rawSql": "SELECT * FROM (VALUES\n                    (now() - interval '12 seconds', '{\"event\":\"deploy_verified\",\"service\":\"api-gateway\",\"version\":\"2.18.4\",\"ms\":184,\"region\":\"eu-central-1\"}', '{\"level\":\"info\",\"instance\":\"eu-central-1\",\"unit\":\"api-gateway\"}'),\n                    (now() - interval '48 seconds', '{\"event\":\"rate_limit_warn\",\"route\":\"/v2/media/upload\",\"status\":429,\"client\":\"batch-importer\",\"ms\":12}', '{\"level\":\"warning\",\"instance\":\"us-west-2\",\"unit\":\"media-worker\"}'),\n                    (now() - interval '2 minutes',  '{\"event\":\"autoscaler_up\",\"service\":\"sync-engine\",\"replicas\":6,\"cpu_pct\":74}', '{\"level\":\"info\",\"instance\":\"us-east-1\",\"unit\":\"sync-engine\"}'),\n                    (now() - interval '4 minutes',  '{\"event\":\"cache_warmed\",\"keys\":48200,\"hit_rate\":96.4,\"ms\":420}', '{\"level\":\"info\",\"instance\":\"eu-west-1\",\"unit\":\"edge-cache\"}'),\n                    (now() - interval '7 minutes',  '{\"event\":\"backup_completed\",\"cluster\":\"pg-primary\",\"size_gb\":48.2,\"ms\":6420}', '{\"level\":\"info\",\"instance\":\"eu-central-1\",\"unit\":\"pgbackrest\"}')\n                ) AS t(\"Time\", \"Line\", \"labels\")",
+          "rawQuery": true,
+          "format": "table"
+        }
+      ]
+    }
+  ]
+}

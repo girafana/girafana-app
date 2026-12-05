@@ -1,0 +1,1693 @@
+import Security
+import StoreKit
+import StoreKitTest
+import XCTest
+@testable import Girafana
+
+final class GirafanaTests: XCTestCase {
+    func testUnitFormatterHandlesGrafanaUnitsAndMappings() {
+        XCTAssertEqual(UnitFormatter.format(value: 42.34, unit: "percent", decimals: 1).text, "42.3%")
+        XCTAssertEqual(UnitFormatter.format(value: 0.256, unit: "percentunit", decimals: 1).text, "25.6%")
+        XCTAssertEqual(UnitFormatter.format(value: 1500, unit: "ms", decimals: 1).text, "1.5 s")
+        XCTAssertEqual(UnitFormatter.format(value: 0.42, unit: "s", decimals: 0).text, "420 ms")
+        XCTAssertEqual(UnitFormatter.format(value: 2_500_000, unit: "decbytes", decimals: 1).text, "2.5 MB")
+
+        let mapping = ValueMapping(
+            type: "value",
+            options: [
+                "0": ValueMappingOption(text: "Down", color: "red"),
+                "1": ValueMappingOption(text: "Up", color: "green"),
+            ]
+        )
+        let up = UnitFormatter.format(value: 1, unit: "short", mappings: [mapping])
+        XCTAssertEqual(up.text, "Up")
+        XCTAssertEqual(up.mappedColor, .green)
+    }
+
+    func testThresholdColors() {
+        let cfg = ThresholdConfig(mode: "absolute", steps: [
+            ThresholdStep(color: "green", value: nil),
+            ThresholdStep(color: "yellow", value: 70),
+            ThresholdStep(color: "red", value: 85),
+        ])
+        XCTAssertEqual(UnitFormatter.thresholdColor(for: 40, config: cfg), .green)
+        XCTAssertEqual(UnitFormatter.thresholdColor(for: 75, config: cfg), .yellow)
+        XCTAssertEqual(UnitFormatter.thresholdColor(for: 92, config: cfg), .red)
+    }
+
+    func testTemplateInterpolationAndLegendFormatting() {
+        let query = TemplateEngine.interpolate(
+            "{role=~\"$role\", instance=~\"$instance\"} [$__interval]",
+            variables: ["role": "api", "instance": "prod-api-1"],
+            timeRange: .h1
+        )
+        XCTAssertEqual(query, "{role=~\"api\", instance=~\"prod-api-1\"} [30s]")
+
+        let legend = TemplateEngine.formatLegend(
+            "{{instance}} / {{unit}}",
+            labels: ["instance": "prod-api-1", "unit": "api-rpc"],
+            fallback: "series"
+        )
+        XCTAssertEqual(legend, "prod-api-1 / api-rpc")
+    }
+
+    func testParseStatAndTimeSeriesFrames() throws {
+        let statPanel = GrafanaPanel(
+            id: 1,
+            title: "Host exporters",
+            description: nil,
+            type: "stat",
+            datasource: DatasourceRef(type: "prometheus", uid: "prometheus-prd"),
+            targets: nil,
+            fieldConfig: FieldConfig(defaults: FieldDefaults(
+                unit: "short",
+                decimals: 0,
+                thresholds: nil,
+                mappings: [ValueMapping(type: "value", options: ["1": ValueMappingOption(text: "Up", color: "green")])],
+                custom: nil
+            )),
+            options: nil,
+            gridPos: nil,
+            panels: nil
+        )
+        let frame = DataFrame(
+            schema: DataFrameSchema(name: nil, refId: "A", fields: [
+                DataFrameField(name: "Time", type: "time", labels: nil, config: nil),
+                DataFrameField(name: "Value", type: "number", labels: ["instance": "prod-api-1"], config: nil),
+            ]),
+            data: DataFrameData(values: [
+                [.number(1_700_000_000_000)],
+                [.number(1)],
+            ])
+        )
+        let target = PanelTarget(refId: "A", datasource: nil, expr: "up", rawSql: nil, rawQuery: nil, format: nil, legendFormat: "{{instance}}", instant: true, range: nil, hide: nil)
+        let parsed = GrafanaClient.parsePanel(statPanel, frames: [(frame, target)])
+        guard case .stat(let items) = parsed else {
+            return XCTFail("Expected stat render data")
+        }
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items[0].label, "prod-api-1")
+        XCTAssertEqual(items[0].formattedValue, "Up")
+        XCTAssertEqual(items[0].color, .green)
+    }
+
+    func testLogEntryPrettyJSONAndLevelInference() {
+        let entry = LogEntry(
+            id: "1",
+            timestamp: Date(),
+            line: "{\"event\":\"rpc_error\",\"code\":\"P0001\",\"ms\":42}",
+            labels: ["level": "error", "unit": "api-rpc"]
+        )
+        XCTAssertEqual(entry.level, "error")
+        XCTAssertEqual(entry.levelColor, .red)
+        XCTAssertNotNil(entry.prettyJSON)
+        XCTAssertTrue(entry.prettyJSON?.contains("\"P0001\"") == true)
+        XCTAssertEqual(entry.structuredSummary?.headline, "rpc_error")
+        XCTAssertEqual(entry.structuredSummary?.pairs.first?.key, "code")
+        XCTAssertEqual(entry.structuredSummary?.pairs.first?.value, "P0001")
+    }
+
+    func testStructuredSummaryKeepsNumbersExact() {
+        let entry = LogEntry(
+            id: "1",
+            timestamp: Date(),
+            line: "{\"msg\":\"done\",\"a_noise\":96.40000000000001,\"b_tiny\":0.0000004,\"c_id\":9007199254740993,\"d_whole\":5.0}",
+            labels: [:]
+        )
+        let pairs = Dictionary(uniqueKeysWithValues: (entry.structuredSummary?.pairs ?? []).map { ($0.key, $0.value) })
+        XCTAssertEqual(pairs["a_noise"], "96.4")
+        XCTAssertEqual(pairs["b_tiny"], "4e-07")
+        XCTAssertEqual(pairs["c_id"], "9007199254740993")
+        XCTAssertEqual(pairs["d_whole"], "5")
+    }
+
+    func testSingleDefaultBaseThresholdStaysNeutral() {
+        let singleBase = ThresholdConfig(mode: "absolute", steps: [
+            ThresholdStep(color: "green", value: nil),
+        ])
+        XCTAssertEqual(UnitFormatter.thresholdColor(for: 42, config: singleBase), .accent)
+    }
+
+    func testMultiServerStoreIsolationAndDeletion() throws {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+
+        let prod = ServerProfile(name: "Production", baseURL: "https://prod.example.com", color: .orange)
+        let homelab = ServerProfile(name: "Homelab", baseURL: "https://home.example.com", alertsEnabled: false, color: .blue)
+
+        store.upsertServer(prod, token: "glsa_prod_token", makeActive: true)
+        store.upsertServer(homelab, token: "glsa_home_token", makeActive: false)
+
+        XCTAssertEqual(store.loadServers().count, 2)
+        XCTAssertEqual(store.loadActiveServerID(), prod.id)
+        XCTAssertEqual(store.loadToken(for: prod.id), "glsa_prod_token")
+        XCTAssertEqual(store.loadToken(for: homelab.id), "glsa_home_token")
+
+        // Favorites are scoped per server
+        _ = store.toggleFavorite(uid: "dash-a", for: prod.id)
+        _ = store.toggleFavorite(uid: "dash-b", for: homelab.id)
+        XCTAssertEqual(store.loadFavorites(for: prod.id), ["dash-a"])
+        XCTAssertEqual(store.loadFavorites(for: homelab.id), ["dash-b"])
+
+        // Pinned panels are tagged per server and do not collide on identical dashboardUID/panelID
+        let prodPin = PinnedPanelConfig(
+            serverID: prod.id,
+            serverName: prod.displayName,
+            dashboardUID: "nodes",
+            dashboardTitle: "Nodes",
+            panelID: 1,
+            panelTitle: "CPU"
+        )
+        let homePin = PinnedPanelConfig(
+            serverID: homelab.id,
+            serverName: homelab.displayName,
+            dashboardUID: "nodes",
+            dashboardTitle: "Nodes",
+            panelID: 1,
+            panelTitle: "CPU"
+        )
+        XCTAssertTrue(store.togglePin(prodPin))
+        XCTAssertTrue(store.togglePin(homePin))
+        XCTAssertEqual(store.loadPinnedPanels().count, 2)
+        XCTAssertTrue(store.isPinned(serverID: prod.id, dashboardUID: "nodes", panelID: 1))
+        XCTAssertTrue(store.isPinned(serverID: homelab.id, dashboardUID: "nodes", panelID: 1))
+
+        // Client construction works for any server ID
+        XCTAssertNoThrow(try GrafanaClient.fromStore(store, serverID: prod.id))
+        XCTAssertNoThrow(try GrafanaClient.fromStore(store, serverID: homelab.id))
+
+        // Removing active server falls back to remaining server and cleans up pins + token
+        store.removeServer(id: prod.id)
+        XCTAssertEqual(store.loadServers().map(\.id), [homelab.id])
+        XCTAssertEqual(store.loadActiveServerID(), homelab.id)
+        XCTAssertNil(store.loadToken(for: prod.id))
+        XCTAssertEqual(store.loadPinnedPanels().map(\.serverID), [homelab.id])
+    }
+
+    func testLegacySingleServerMigration() throws {
+        let suiteName = "app.girafana.tests.migration.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Seed legacy single-server keys
+        let legacyConfig = ServerConfig(baseURL: "https://legacy.example.com", defaultLokiUID: "loki-1")
+        defaults.set(try JSONEncoder().encode(legacyConfig), forKey: "grafana-server-config")
+        defaults.set("glsa_legacy_token", forKey: "grafana-service-account")
+        defaults.set(["dash-legacy"], forKey: "girafana.favoriteDashboards")
+        let legacyPin = PinnedPanelConfig(
+            dashboardUID: "dash-legacy",
+            dashboardTitle: "Legacy",
+            panelID: 7,
+            panelTitle: "Requests"
+        )
+        defaults.set(try JSONEncoder().encode([legacyPin]), forKey: "grafana-pinned-panels")
+
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let migratedServers = store.loadServers()
+        XCTAssertEqual(migratedServers.count, 1)
+        let server = try XCTUnwrap(migratedServers.first)
+        XCTAssertEqual(server.baseURL, "https://legacy.example.com")
+        XCTAssertEqual(server.defaultLokiUID, "loki-1")
+        XCTAssertEqual(store.loadActiveServerID(), server.id)
+        XCTAssertEqual(store.loadToken(for: server.id), "glsa_legacy_token")
+        XCTAssertEqual(store.loadFavorites(for: server.id), ["dash-legacy"])
+        XCTAssertEqual(store.loadPinnedPanels().first?.serverID, server.id)
+        XCTAssertTrue(store.isPinned(serverID: server.id, dashboardUID: "dash-legacy", panelID: 7))
+    }
+
+    func testBasicAuthAndCustomHeadersRequestBuilding() {
+        let url = URL(string: "https://grafana.example.com/api/search")!
+
+        // Bearer token + Cloudflare Access headers
+        var bearerReq = URLRequest(url: url)
+        GrafanaClient.applyRequestHeaders(
+            to: &bearerReq,
+            auth: .bearer("glsa_secret_123"),
+            customHeaders: [
+                CustomHTTPHeader(name: " CF-Access-Client-Id ", value: " client-id-abc "),
+                CustomHTTPHeader(name: "CF-Access-Client-Secret", value: "client-secret-xyz"),
+                CustomHTTPHeader(name: "   ", value: "ignored"),
+            ]
+        )
+        XCTAssertEqual(bearerReq.value(forHTTPHeaderField: "Authorization"), "Bearer glsa_secret_123")
+        XCTAssertEqual(bearerReq.value(forHTTPHeaderField: "CF-Access-Client-Id"), "client-id-abc")
+        XCTAssertEqual(bearerReq.value(forHTTPHeaderField: "CF-Access-Client-Secret"), "client-secret-xyz")
+        XCTAssertEqual(bearerReq.value(forHTTPHeaderField: "Accept"), "application/json")
+
+        // Basic auth Base64 encoding
+        var basicReq = URLRequest(url: url)
+        GrafanaClient.applyRequestHeaders(
+            to: &basicReq,
+            auth: .basic(username: "admin", password: "s3cr3t!"),
+            customHeaders: [CustomHTTPHeader(name: "X-Custom-Proxy", value: "homelab")]
+        )
+        let expectedBasic = "Basic " + Data("admin:s3cr3t!".utf8).base64EncodedString()
+        XCTAssertEqual(basicReq.value(forHTTPHeaderField: "Authorization"), expectedBasic)
+        XCTAssertEqual(basicReq.value(forHTTPHeaderField: "X-Custom-Proxy"), "homelab")
+    }
+
+    func testServerProfileBackwardCompatibilityAndCustomHeaderStorage() throws {
+        // Legacy JSON missing authMethod, username, allowInvalidTLS, isDemo
+        let legacyJSON = """
+        {
+            "id": "11111111-2222-3333-4444-555555555555",
+            "name": "Legacy",
+            "baseURL": "https://old.example.com",
+            "alertsEnabled": true,
+            "color": "orange"
+        }
+        """
+        let decoded = try JSONDecoder().decode(ServerProfile.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.authMethod, .bearerToken)
+        XCTAssertNil(decoded.username)
+        XCTAssertFalse(decoded.allowInvalidTLS)
+        XCTAssertFalse(decoded.isDemo)
+
+        let suiteName = "app.girafana.tests.auth.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+
+        let basicServer = ServerProfile(
+            name: "Homelab",
+            baseURL: "https://192.168.1.50:3000",
+            authMethod: .basicAuth,
+            username: "viewer",
+            allowInvalidTLS: true
+        )
+        let headers = [
+            CustomHTTPHeader(name: "CF-Access-Client-Id", value: "id-1"),
+            CustomHTTPHeader(name: "CF-Access-Client-Secret", value: "sec-2"),
+        ]
+        store.upsertServer(basicServer, token: "my-password", customHeaders: headers, makeActive: true)
+
+        XCTAssertTrue(store.hasCredentials(for: basicServer))
+        XCTAssertEqual(store.loadCustomHeaders(for: basicServer.id).count, 2)
+        XCTAssertNoThrow(try GrafanaClient.fromProfile(basicServer, store: store))
+
+        // Basic auth without username should fail credential check
+        var missingUser = basicServer
+        missingUser.username = ""
+        XCTAssertFalse(store.hasCredentials(for: missingUser))
+        XCTAssertThrowsError(try GrafanaClient.fromProfile(missingUser, store: store))
+
+        // Anonymous auth requires no stored secret and sends no Authorization header
+        let anonServer = ServerProfile(
+            name: "Grafana Play",
+            baseURL: "https://play.grafana.org",
+            authMethod: .anonymous
+        )
+        store.upsertServer(anonServer, token: nil, makeActive: false)
+        XCTAssertTrue(store.hasCredentials(for: anonServer))
+        XCTAssertNoThrow(try GrafanaClient.fromProfile(anonServer, store: store))
+        XCTAssertNil(GrafanaAuth.anonymous.authorizationHeaderValue)
+
+        // Removing server deletes custom headers too
+        store.removeServer(id: basicServer.id)
+        XCTAssertTrue(store.loadCustomHeaders(for: basicServer.id).isEmpty)
+    }
+
+    func testOfflineDemoClientEndToEnd() async throws {
+        let suiteName = "app.girafana.tests.demo.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+
+        let demoProfile = ServerProfile.makeDemoProfile()
+        store.upsertServer(demoProfile, token: nil, makeActive: true)
+        XCTAssertTrue(store.hasCredentials(for: demoProfile))
+
+        let client = try GrafanaClient.fromStore(store)
+        let dashboards = try await client.listDashboards()
+        XCTAssertGreaterThanOrEqual(dashboards.count, 2)
+        XCTAssertTrue(dashboards.contains(where: { $0.uid == DemoDataProvider.productionDashboardUID }))
+
+        let datasources = try await client.listDatasources()
+        XCTAssertTrue(datasources.contains(where: { $0.type == "loki" }))
+        XCTAssertTrue(datasources.contains(where: { $0.type == "prometheus" }))
+
+        let doc = try await client.fetchDashboard(uid: DemoDataProvider.productionDashboardUID)
+        let panels = doc.panels ?? []
+        let rendered = await client.queryPanels(panels, timeRange: .h6)
+        for panel in panels where panel.type != "row" {
+            let data = rendered[panel.id]
+            XCTAssertNotNil(data, "Missing demo render data for panel \(panel.id) (\(panel.displayTitle))")
+            if case .empty = data {
+                XCTFail("Unexpected empty demo data for panel \(panel.id)")
+            }
+        }
+
+        // Loki demo label values & filtering
+        let instances = try await client.lokiLabelValues(datasourceUID: "loki-demo", label: "instance", range: .h24)
+        XCTAssertFalse(instances.isEmpty)
+
+        let errorLogs = try await client.lokiQueryRange(
+            datasourceUID: "loki-demo",
+            query: "{level=\"error\"}",
+            range: .h1
+        )
+        XCTAssertFalse(errorLogs.isEmpty)
+        XCTAssertTrue(errorLogs.allSatisfy { $0.level == "error" })
+
+        let nonSSHLogs = try await client.lokiQueryRange(
+            datasourceUID: "loki-demo",
+            query: "{instance=~\".+\", unit!=\"ssh\"}",
+            range: .h1
+        )
+        XCTAssertTrue(nonSSHLogs.allSatisfy { $0.unit != "ssh" })
+
+        let regexLogs = try await client.lokiQueryRange(
+            datasourceUID: "loki-demo",
+            query: "{instance=~\".+\"} |~ \"transcode_timeout\"",
+            range: .h1
+        )
+        XCTAssertEqual(regexLogs.count, 1)
+
+        // Alerts snapshot
+        let alerts = await client.fetchAlertsSnapshot()
+        XCTAssertGreaterThan(alerts.activeAlerts.count, 0)
+        XCTAssertGreaterThan(alerts.rules.count, 0)
+    }
+
+    func testTableColumnSizingAndSmartSorting() {
+        let columns = ["Endpoint", "Region", "P95", "RPS", "Status"]
+        let rows = [
+            ["/v2/feed/timeline", "eu-central", "34 ms", "1,240", "Healthy"],
+            ["/v2/media/upload", "eu-central", "118 ms", "410", "Degraded"],
+            ["/v2/auth/session", "eu-west", "19 ms", "890", "Healthy"],
+            ["/v2/search/query", "us-east", "1.5 s", "630", "Healthy"],
+            ["/v2/webhooks/stripe", "us-east", "290 ms", "95", "Error"],
+        ]
+
+        let numericFlags = TableLayoutHelper.detectNumericColumns(columnCount: columns.count, rows: rows)
+        XCTAssertEqual(numericFlags, [false, false, false, true, false])
+
+        // Auto-fit widths should give Endpoint noticeably more room than short columns and fill availableWidth
+        let autoWidths = TableLayoutHelper.resolveColumnWidths(
+            columns: columns,
+            rows: rows,
+            numericFlags: numericFlags,
+            savedWidths: [:],
+            availableWidth: 640,
+            isWide: true,
+            headerFontSize: 13,
+            cellFontSize: 14,
+            badgeFontSize: 12.5
+        )
+        XCTAssertEqual(autoWidths.count, 5)
+        XCTAssertGreaterThan(autoWidths[0], autoWidths[2])
+        XCTAssertGreaterThanOrEqual(autoWidths.reduce(0, +), 638)
+
+        // Explicit user-resized widths are preserved and clamped
+        let customWidths = TableLayoutHelper.resolveColumnWidths(
+            columns: columns,
+            rows: rows,
+            numericFlags: numericFlags,
+            savedWidths: ["Endpoint": 320, "P95": 20],
+            availableWidth: 640,
+            isWide: true,
+            headerFontSize: 13,
+            cellFontSize: 14,
+            badgeFontSize: 12.5
+        )
+        XCTAssertEqual(customWidths[0], 320)
+        XCTAssertEqual(customWidths[2], CGFloat(TablePanelLayout.minColumnWidth))
+
+        // Unit-aware sorting: 19 ms < 34 ms < 118 ms < 290 ms < 1.5 s
+        let sortedByP95Asc = TableLayoutHelper.sortRows(
+            rows,
+            columns: columns,
+            sort: TableSortState(columnName: "P95", direction: .ascending)
+        )
+        XCTAssertEqual(sortedByP95Asc.map { $0[2] }, ["19 ms", "34 ms", "118 ms", "290 ms", "1.5 s"])
+
+        // Comma-formatted numeric sorting descending: 1,240 > 890 > 630 > 410 > 95
+        let sortedByRPSDesc = TableLayoutHelper.sortRows(
+            rows,
+            columns: columns,
+            sort: TableSortState(columnName: "RPS", direction: .descending)
+        )
+        XCTAssertEqual(sortedByRPSDesc.map { $0[3] }, ["1,240", "890", "630", "410", "95"])
+    }
+
+    func testLocalLayoutPreferencesPersistenceAndServerCleanup() throws {
+        let suiteName = "app.girafana.tests.layout.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let serverA = ServerProfile(name: "Prod", baseURL: "https://prod.example.com")
+        let serverB = ServerProfile(name: "Stage", baseURL: "https://stage.example.com")
+        store.upsertServer(serverA, token: "tok-a", makeActive: true)
+        store.upsertServer(serverB, token: "tok-b", makeActive: false)
+
+        let keyA = LocalLayoutPreferences.makeDashboardKey(serverID: serverA.id, dashboardUID: "api-dash")
+        let keyB = LocalLayoutPreferences.makeDashboardKey(serverID: serverB.id, dashboardUID: "api-dash")
+
+        var prefs = LocalLayoutPreferences()
+        XCTAssertFalse(prefs.logsLiveTailEnabled)
+        prefs.dashboardSidebarWidth = LocalLayoutPreferences.clampSidebarWidth(340)
+        prefs.logsInspectorWidth = LocalLayoutPreferences.clampLogsInspectorWidth(420)
+        prefs.logsLiveTailEnabled = true
+        prefs.lastDashboardUIDByServer[serverA.id.uuidString] = "api-dash"
+        prefs.lastDashboardUIDByServer[serverB.id.uuidString] = "nodes-dash"
+        prefs.dashboards[keyA] = DashboardLayoutState(
+            collapsedSections: ["Overview"],
+            timeRange: .h24,
+            fullWidthPanelIDs: [21],
+            panelHeights: [21: 310],
+            tableLayouts: [
+                31: TablePanelLayout(
+                    columnWidths: ["Endpoint": 265],
+                    sort: TableSortState(columnName: "P95", direction: .descending),
+                    wrapText: true,
+                    rowLimit: 0
+                ),
+            ]
+        )
+        prefs.dashboards[keyB] = DashboardLayoutState(collapsedSections: ["Compute"])
+
+        store.saveLocalLayoutPreferences(prefs)
+        let reloaded = store.loadLocalLayoutPreferences()
+        XCTAssertEqual(reloaded, prefs)
+        XCTAssertTrue(reloaded.logsLiveTailEnabled)
+        XCTAssertTrue(reloaded.hasVisualCustomizations)
+        XCTAssertEqual(reloaded.dashboards[keyA]?.tableLayouts[31]?.columnWidths["Endpoint"], 265)
+        XCTAssertEqual(reloaded.dashboards[keyA]?.tableLayouts[31]?.wrapText, true)
+        XCTAssertEqual(reloaded.dashboards[keyA]?.timeRange, .h24)
+
+        // Removing server A removes server A's dashboard layout & last dashboard while keeping server B and global prefs
+        store.removeServer(id: serverA.id)
+        let afterDelete = store.loadLocalLayoutPreferences()
+        XCTAssertNil(afterDelete.dashboards[keyA])
+        XCTAssertNil(afterDelete.lastDashboardUIDByServer[serverA.id.uuidString])
+        XCTAssertNotNil(afterDelete.dashboards[keyB])
+        XCTAssertEqual(afterDelete.lastDashboardUIDByServer[serverB.id.uuidString], "nodes-dash")
+        XCTAssertEqual(afterDelete.dashboardSidebarWidth, 340)
+        XCTAssertEqual(afterDelete.logsInspectorWidth, 420)
+        XCTAssertTrue(afterDelete.logsLiveTailEnabled)
+
+        // Legacy persisted JSON without logsLiveTailEnabled decodes safely as false, and live tail alone is not a visual customization
+        let legacyJSON = Data(#"{"dashboardSidebarWidth":300,"lastDashboardUIDByServer":{},"dashboards":{}}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(LocalLayoutPreferences.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.dashboardSidebarWidth, 300)
+        XCTAssertFalse(decodedLegacy.logsLiveTailEnabled)
+
+        let liveOnly = LocalLayoutPreferences(logsLiveTailEnabled: true)
+        XCTAssertFalse(liveOnly.hasVisualCustomizations)
+    }
+
+    func testProEntitlementResolutionPrecedenceAndExpiry() {
+        let now = Date()
+        let future = now.addingTimeInterval(3600 * 24 * 30)
+        let past = now.addingTimeInterval(-60)
+
+        // Empty -> Free
+        XCTAssertFalse(PurchaseManager.resolveEntitlement(from: [], now: now).isPro)
+
+        // Revoked & expired transactions are ignored
+        let ignored = PurchaseManager.resolveEntitlement(
+            from: [
+                .init(productID: ProProductID.lifetime.rawValue, revocationDate: past, expirationDate: nil),
+                .init(productID: ProProductID.annual.rawValue, revocationDate: nil, expirationDate: past),
+            ],
+            now: now
+        )
+        XCTAssertFalse(ignored.isPro)
+
+        // The retired Monthly plan, like any unknown product, gives no Pro; Annual still counts
+        let annualWins = PurchaseManager.resolveEntitlement(
+            from: [
+                .init(productID: "app.girafana.pro.monthly", revocationDate: nil, expirationDate: future),
+                .init(productID: ProProductID.annual.rawValue, revocationDate: nil, expirationDate: future),
+            ],
+            now: now
+        )
+        XCTAssertTrue(annualWins.isPro)
+        XCTAssertEqual(annualWins.productID, ProProductID.annual.rawValue)
+        XCTAssertEqual(annualWins.expirationDate, future)
+
+        // Lifetime wins over Annual and has nil expiration
+        let lifetimeWins = PurchaseManager.resolveEntitlement(
+            from: [
+                .init(productID: ProProductID.annual.rawValue, revocationDate: nil, expirationDate: future),
+                .init(productID: ProProductID.lifetime.rawValue, revocationDate: nil, expirationDate: nil),
+            ],
+            now: now
+        )
+        XCTAssertTrue(lifetimeWins.isPro)
+        XCTAssertTrue(lifetimeWins.isLifetime)
+        XCTAssertNil(lifetimeWins.expirationDate)
+    }
+
+    func testProEntitlementPersistsAcrossSignOut() {
+        let suiteName = "app.girafana.tests.pro.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        XCTAssertFalse(store.loadProEntitlement().isPro)
+
+        let proStatus = ProEntitlementStatus(
+            isPro: true,
+            productID: ProProductID.lifetime.rawValue,
+            planName: "Lifetime"
+        )
+        store.saveProEntitlement(proStatus)
+        XCTAssertTrue(store.loadProEntitlement().isPro)
+        XCTAssertTrue(store.loadProEntitlement().isLifetime)
+
+        // Signing out of Grafana servers must preserve the user's paid Pro entitlement
+        let srv = ServerProfile(name: "Prod", baseURL: "https://prod.example.com")
+        store.upsertServer(srv, token: "glsa_123", makeActive: true)
+        store.clearAll()
+        XCTAssertTrue(store.loadServers().isEmpty)
+        XCTAssertTrue(store.loadProEntitlement().isPro)
+    }
+
+    @MainActor
+    func testFreeTierGatingAllowsFirstRealServerAndDemoMode() {
+        let appState = AppState()
+        appState.servers = [ServerProfile.makeDemoProfile()]
+        appState.activeServerID = ServerProfile.demoServerID
+
+        // Demo server does not consume the 1 free real-server slot
+        XCTAssertEqual(appState.realServerCount, 0)
+        XCTAssertTrue(appState.canAddAnotherRealServer(isPro: false))
+        // Demo server allows trying Wallboard & Live Tail freely
+        XCTAssertTrue(appState.canUseWallboardRotation(isPro: false))
+        XCTAssertTrue(appState.canUseLiveTail(isPro: false))
+
+        // Adding 1 real server consumes the free slot and gates Pro features on that real server
+        let prod = ServerProfile(name: "Prod", baseURL: "https://prod.example.com")
+        appState.servers.append(prod)
+        appState.activeServerID = prod.id
+
+        XCTAssertEqual(appState.realServerCount, 1)
+        XCTAssertFalse(appState.canAddAnotherRealServer(isPro: false))
+        XCTAssertTrue(appState.canAddAnotherRealServer(isPro: true))
+        XCTAssertFalse(appState.canUseWallboardRotation(isPro: false))
+        XCTAssertTrue(appState.canUseWallboardRotation(isPro: true))
+        XCTAssertFalse(appState.canUseLiveTail(isPro: false))
+        XCTAssertTrue(appState.canUseLiveTail(isPro: true))
+    }
+
+    @MainActor
+    func testLocalStoreKitConfigurationLoadsAndPurchases() async throws {
+        let session = try SKTestSession(configurationFileNamed: "Girafana")
+        session.resetToDefaultState()
+        session.disableDialogs = true
+        session.clearTransactions()
+        defer {
+            session.clearTransactions()
+            session.resetToDefaultState()
+        }
+
+        let suiteName = "app.girafana.tests.storekit.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let manager = PurchaseManager(store: store)
+
+        await manager.loadProducts()
+        XCTAssertEqual(manager.productsByID.count, 2)
+        XCTAssertNotNil(manager.product(for: .lifetime))
+        XCTAssertNotNil(manager.product(for: .annual))
+        XCTAssertFalse(manager.isPro)
+
+        // Ensure a Force Free override is cleared when a real StoreKit purchase succeeds
+        manager.setDebugProOverride(false)
+        XCTAssertEqual(manager.debugOverrideState, false)
+
+        let outcome = await manager.purchase(.annual)
+        XCTAssertEqual(outcome, .purchased)
+        XCTAssertFalse(manager.isPurchasing)
+        XCTAssertNil(manager.debugOverrideState)
+        XCTAssertTrue(manager.isPro)
+        XCTAssertEqual(manager.entitlement.productID, ProProductID.annual.rawValue)
+    }
+
+    func testCloudSyncEngineMergesServersFavoritesPinsAndRespectsTombstonesAndLocalPrefs() {
+        let macSuite = "app.girafana.tests.icloud.mac.\(UUID().uuidString)"
+        let phoneSuite = "app.girafana.tests.icloud.phone.\(UUID().uuidString)"
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: macSuite)
+            UserDefaults.standard.removePersistentDomain(forName: phoneSuite)
+        }
+
+        let cloud = InMemoryCloudKVStore()
+        let macStore = CredentialStore(service: macSuite, suiteName: macSuite, useKeychain: false)
+        let phoneStore = CredentialStore(service: phoneSuite, suiteName: phoneSuite, useKeychain: false)
+        let macSync = CloudSyncEngine(store: macStore, cloud: cloud)
+        let phoneSync = CloudSyncEngine(store: phoneStore, cloud: cloud)
+
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        // Mac adds Prod + local Demo + Mac-specific DisplayPreferences
+        let prod = ServerProfile(name: "Production", baseURL: "https://prod.example.com", color: .blue)
+        macStore.upsertServer(prod, token: "glsa_prod", makeActive: true)
+        macSync.recordServerUpsert(prod, at: t0)
+
+        let demo = ServerProfile.makeDemoProfile()
+        macStore.upsertServer(demo, token: nil, makeActive: true) // active on Mac is Demo
+        macSync.recordServerUpsert(demo, at: t0)
+
+        _ = macStore.toggleFavorite(uid: "dash-cpu", for: prod.id)
+        macSync.recordFavoritesChange(for: prod.id, at: t0)
+
+        let pin = PinnedPanelConfig(
+            serverID: prod.id,
+            serverName: prod.displayName,
+            dashboardUID: "dash-cpu",
+            dashboardTitle: "CPU",
+            panelID: 1,
+            panelTitle: "Load"
+        )
+        _ = macStore.togglePin(pin)
+        macSync.recordPinnedPanelsChange(at: t0)
+
+        var macDisplay = DisplayPreferences()
+        macDisplay.scale = .wallboard
+        macStore.saveDisplayPreferences(macDisplay)
+
+        // iPhone has its own local DisplayPreferences and no servers yet
+        var phoneDisplay = DisplayPreferences()
+        phoneDisplay.scale = .compact
+        phoneStore.saveDisplayPreferences(phoneDisplay)
+
+        // iPhone syncs from iCloud
+        let phonePull = phoneSync.syncNow(at: t0.addingTimeInterval(5))
+        XCTAssertTrue(phonePull.didChangeLocalState)
+        XCTAssertEqual(phonePull.addedServerIDs, [prod.id])
+        XCTAssertEqual(phoneStore.loadServers().map(\.id), [prod.id]) // Demo did NOT sync
+        XCTAssertEqual(phoneStore.loadFavorites(for: prod.id), ["dash-cpu"])
+        XCTAssertEqual(phoneStore.loadPinnedPanels().count, 1)
+        // Display preferences and active selection stay device-local
+        XCTAssertEqual(phoneStore.loadDisplayPreferences().scale, .compact)
+        XCTAssertEqual(macStore.loadActiveServerID(), demo.id)
+        XCTAssertEqual(phoneStore.loadActiveServerID(), prod.id)
+
+        // iPhone renames Prod and updates favorites at t0 + 20
+        var renamed = prod
+        renamed.name = "Prod EU"
+        phoneStore.upsertServer(renamed, makeActive: false)
+        phoneSync.recordServerUpsert(renamed, at: t0.addingTimeInterval(20))
+        _ = phoneStore.toggleFavorite(uid: "dash-mem", for: prod.id)
+        phoneSync.recordFavoritesChange(for: prod.id, at: t0.addingTimeInterval(20))
+
+        // Mac syncs and receives the rename + favorite, while keeping local Demo & active server
+        let macPull = macSync.syncNow(at: t0.addingTimeInterval(25))
+        XCTAssertTrue(macPull.didChangeLocalState)
+        XCTAssertEqual(macStore.server(id: prod.id)?.name, "Prod EU")
+        XCTAssertEqual(macStore.loadFavorites(for: prod.id), ["dash-cpu", "dash-mem"])
+        XCTAssertTrue(macStore.loadServers().contains(where: \.isDemo))
+        XCTAssertEqual(macStore.loadActiveServerID(), demo.id)
+
+        // Mac deletes Prod at t0 + 40; iPhone syncs and removes Prod without resurrecting it
+        macStore.removeServer(id: prod.id)
+        macSync.recordServerRemoval(id: prod.id, at: t0.addingTimeInterval(40))
+
+        let phoneDeletePull = phoneSync.syncNow(at: t0.addingTimeInterval(45))
+        XCTAssertTrue(phoneDeletePull.didChangeLocalState)
+        XCTAssertEqual(phoneDeletePull.removedServerIDs, [prod.id])
+        XCTAssertTrue(phoneStore.loadServers().isEmpty)
+        XCTAssertTrue(phoneStore.loadFavorites(for: prod.id).isEmpty)
+        XCTAssertTrue(phoneStore.loadPinnedPanels().isEmpty)
+
+        // Disabling sync on iPhone makes syncNow a no-op
+        _ = phoneSync.setEnabled(false, at: t0.addingTimeInterval(50))
+        let staging = ServerProfile(name: "Staging", baseURL: "https://staging.example.com")
+        macStore.upsertServer(staging, token: "glsa_stg", makeActive: false)
+        macSync.recordServerUpsert(staging, at: t0.addingTimeInterval(55))
+        let disabledResult = phoneSync.syncNow(at: t0.addingTimeInterval(60))
+        XCTAssertFalse(disabledResult.didChangeLocalState)
+        XCTAssertTrue(phoneStore.loadServers().isEmpty)
+    }
+
+    func testPinnedDashboardsPersistenceCleanupAndCloudSync() throws {
+        let macSuite = "app.girafana.tests.pinnedDash.mac.\(UUID().uuidString)"
+        let ipadSuite = "app.girafana.tests.pinnedDash.ipad.\(UUID().uuidString)"
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: macSuite)
+            UserDefaults.standard.removePersistentDomain(forName: ipadSuite)
+        }
+
+        let cloud = InMemoryCloudKVStore()
+        let macStore = CredentialStore(service: macSuite, suiteName: macSuite, useKeychain: false)
+        let ipadStore = CredentialStore(service: ipadSuite, suiteName: ipadSuite, useKeychain: false)
+        let macSync = CloudSyncEngine(store: macStore, cloud: cloud)
+        let ipadSync = CloudSyncEngine(store: ipadStore, cloud: cloud)
+
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let prod = ServerProfile(name: "Production", baseURL: "https://prod.example.com", color: .orange)
+        let homelab = ServerProfile(name: "Homelab", baseURL: "https://home.example.com", color: .blue)
+        let demo = ServerProfile.makeDemoProfile()
+
+        macStore.upsertServer(prod, token: "glsa_prod", makeActive: true)
+        macSync.recordServerUpsert(prod, at: t0)
+        macStore.upsertServer(homelab, token: "glsa_home", makeActive: false)
+        macSync.recordServerUpsert(homelab, at: t0)
+        macStore.upsertServer(demo, token: nil, makeActive: false)
+
+        // Pin dashboards across servers, including identical UID on two different servers
+        let prodLogs = PinnedDashboardConfig(
+            serverID: prod.id,
+            serverName: prod.displayName,
+            dashboardUID: "overview",
+            dashboardTitle: "Production logs",
+            tags: ["hetzner", "logs"]
+        )
+        let homeOverview = PinnedDashboardConfig(
+            serverID: homelab.id,
+            serverName: homelab.displayName,
+            dashboardUID: "overview",
+            dashboardTitle: "Homelab servers",
+            tags: ["node"]
+        )
+        let demoDash = PinnedDashboardConfig(
+            serverID: demo.id,
+            serverName: demo.displayName,
+            dashboardUID: DemoDataProvider.productionDashboardUID,
+            dashboardTitle: "Orbit Cloud · Production",
+            tags: ["demo"]
+        )
+
+        XCTAssertEqual(prodLogs.iconName, "text.alignleft")
+        XCTAssertEqual(homeOverview.iconName, "server.rack")
+        XCTAssertEqual(demoDash.iconName, "chart.bar.xaxis")
+
+        XCTAssertTrue(macStore.togglePinnedDashboard(prodLogs))
+        XCTAssertTrue(macStore.togglePinnedDashboard(homeOverview))
+        XCTAssertTrue(macStore.togglePinnedDashboard(demoDash))
+        macSync.recordPinnedDashboardsChange(at: t0)
+
+        XCTAssertEqual(macStore.loadPinnedDashboards().map(\.id), [prodLogs.id, homeOverview.id, demoDash.id])
+        XCTAssertTrue(macStore.isDashboardPinned(serverID: prod.id, dashboardUID: "overview"))
+        XCTAssertTrue(macStore.isDashboardPinned(serverID: homelab.id, dashboardUID: "overview"))
+
+        // Renaming a server updates cached serverName on its pinned dashboards
+        var renamedProd = prod
+        renamedProd.name = "Production EU"
+        macStore.upsertServer(renamedProd, makeActive: false)
+        macSync.recordServerUpsert(renamedProd, at: t0.addingTimeInterval(5))
+        XCTAssertEqual(
+            macStore.loadPinnedDashboards().first(where: { $0.id == prodLogs.id })?.serverName,
+            "Production EU"
+        )
+
+        // iPad pulls real pinned dashboards (excluding Demo) in the same order
+        let ipadPull = ipadSync.syncNow(at: t0.addingTimeInterval(10))
+        XCTAssertTrue(ipadPull.didChangeLocalState)
+        XCTAssertEqual(ipadStore.loadPinnedDashboards().map(\.id), [prodLogs.id, homeOverview.id])
+
+        // Toggling an already-pinned dashboard unpins it
+        XCTAssertFalse(ipadStore.togglePinnedDashboard(homeOverview))
+        ipadSync.recordPinnedDashboardsChange(at: t0.addingTimeInterval(20))
+        XCTAssertEqual(ipadStore.loadPinnedDashboards().map(\.id), [prodLogs.id])
+
+        // Mac syncs the unpin while keeping its local Demo pin intact
+        let macPull = macSync.syncNow(at: t0.addingTimeInterval(25))
+        XCTAssertTrue(macPull.didChangeLocalState)
+        XCTAssertEqual(macStore.loadPinnedDashboards().map(\.id), [prodLogs.id, demoDash.id])
+
+        // Removing Prod deletes its pinned dashboard locally and propagates to iPad
+        macStore.removeServer(id: prod.id)
+        macSync.recordServerRemoval(id: prod.id, at: t0.addingTimeInterval(35))
+        XCTAssertEqual(macStore.loadPinnedDashboards().map(\.id), [demoDash.id])
+
+        let ipadDeletePull = ipadSync.syncNow(at: t0.addingTimeInterval(40))
+        XCTAssertTrue(ipadDeletePull.didChangeLocalState)
+        XCTAssertTrue(ipadStore.loadPinnedDashboards().isEmpty)
+    }
+    func testAlertsSnapshotMarksFailedSourcesInsteadOfReportingAllClear() async throws {
+        // Alertmanager times out (503), the Grafana rules endpoint answers, and the one
+        // Prometheus datasource has no ruler (404).
+        StubAlertsURLProtocol.responses = [
+            "/api/alertmanager/grafana/api/v2/alerts": (503, "upstream timeout"),
+            "/api/prometheus/grafana/api/v1/rules": (200, #"{"data":{"groups":[]}}"#),
+            "/api/datasources/proxy/uid/prom-a/api/v1/rules": (404, "not found"),
+        ]
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubAlertsURLProtocol.self]
+        let client = GrafanaClient(
+            baseURL: URL(string: "https://grafana.test")!,
+            auth: .bearer("t"),
+            session: URLSession(configuration: config)
+        )
+
+        let partial = await client.fetchAlertsSnapshot(prometheusUIDs: ["prom-a"])
+        XCTAssertEqual(partial.failedSources, ["Grafana"])
+        XCTAssertFalse(partial.isComplete)
+
+        StubAlertsURLProtocol.responses["/api/alertmanager/grafana/api/v2/alerts"] = (200, "[]")
+        let complete = await client.fetchAlertsSnapshot(prometheusUIDs: ["prom-a"])
+        XCTAssertTrue(complete.isComplete, "A 404 from a datasource without a ruler is a real empty answer")
+    }
+
+    func testAlertsSnapshotCarriesForwardAlertsOfFailedSources() {
+        func alert(_ id: String, _ source: String) -> GrafanaActiveAlert {
+            GrafanaActiveAlert(
+                id: id, name: id, summary: "", description: "", severity: .critical, state: "active",
+                source: source, startsAt: nil, labels: [:], annotations: [:], generatorURL: nil
+            )
+        }
+        let previous = AlertsSnapshot(
+            activeAlerts: [alert("am-1", "Grafana"), alert("prom:a:x", "Prometheus")],
+            rules: []
+        )
+        let failedGrafana = AlertsSnapshot(activeAlerts: [], rules: [], failedSources: ["Grafana"])
+        XCTAssertEqual(failedGrafana.carryingForward(from: previous).activeAlerts.map(\.id), ["am-1"])
+
+        let complete = AlertsSnapshot(activeAlerts: [], rules: [])
+        XCTAssertTrue(complete.carryingForward(from: previous).activeAlerts.isEmpty)
+    }
+
+    @MainActor
+    func testRemovingServerClearsNotificationBadgeAndSeenFiringIDs() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+
+        let prod = ServerProfile(name: "Production", baseURL: "https://prod.example.com", alertsEnabled: true)
+        let lab = ServerProfile(name: "Homelab", baseURL: "https://lab.example.com", alertsEnabled: true)
+        store.upsertServer(prod, token: "tok-prod", makeActive: true)
+        store.upsertServer(lab, token: "tok-lab")
+        store.saveNotificationPreferences(NotificationPreferences(enabled: true, notifyOnResolved: true))
+        store.recordRelayShownPush(RelayShownPush(serverID: prod.id.uuidString, status: "firing", names: ["a1"], date: Date()))
+        store.recordRelayShownPush(RelayShownPush(serverID: lab.id.uuidString, status: "firing", names: ["b1"], date: Date()))
+
+        var recordedBadges: [Int] = []
+        var removedDeliveredIDs: [[String]] = []
+        var postedTitles: [String] = []
+        var deliveredInCenter: [AlertNotificationManager.DeliveredNotificationInfo] = [
+            .init(identifier: "notif-prod", serverID: prod.id.uuidString),
+            .init(identifier: "notif-lab", serverID: lab.id.uuidString),
+            .init(identifier: "notif-resolved", serverID: nil),
+        ]
+
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: { .init(authorized: true, canBadge: true) },
+            setBadgeCount: { recordedBadges.append($0) },
+            fetchDeliveredNotifications: { deliveredInCenter },
+            removeDeliveredNotifications: { ids in
+                removedDeliveredIDs.append(ids)
+                let idSet = Set(ids)
+                deliveredInCenter.removeAll { idSet.contains($0.identifier) }
+            },
+            fetchRelayedAlerts: { RelayedAlerts() },
+            postNotification: { _, title, _, _, _, _ in postedTitles.append(title) }
+        )
+
+        func makeAlert(_ id: String) -> GrafanaActiveAlert {
+            GrafanaActiveAlert(
+                id: id, name: id, summary: "", description: "", severity: .critical, state: "active",
+                source: "Grafana", startsAt: nil, labels: [:], annotations: [:], generatorURL: nil
+            )
+        }
+
+        await manager.processServerSnapshots([
+            (server: prod, snapshot: AlertsSnapshot(activeAlerts: [makeAlert("a1"), makeAlert("a2")], rules: [])),
+            (server: lab, snapshot: AlertsSnapshot(activeAlerts: [makeAlert("b1")], rules: [])),
+        ], runID: manager.beginPoll(), announceNew: false)
+
+        XCTAssertEqual(recordedBadges, [3])
+        XCTAssertEqual(store.loadNotificationPreferences().seenFiringIDs.count, 3)
+
+        // Removing prod immediately drops its alerts and relay history, and clears its delivered notification.
+        store.removeServer(id: prod.id)
+        XCTAssertEqual(store.loadNotificationPreferences().seenFiringIDs, ["\(lab.id.uuidString)::b1"])
+        XCTAssertEqual(store.loadRelayShownPushes().map(\.serverID), [lab.id.uuidString])
+
+        await manager.reconcileMonitoredServers()
+        XCTAssertEqual(recordedBadges, [3, 1])
+        XCTAssertEqual(removedDeliveredIDs.last, ["notif-prod"])
+
+        // Removing the last remaining server clears the badge to 0 and clears all delivered notifications.
+        store.removeServer(id: lab.id)
+        XCTAssertTrue(store.loadNotificationPreferences().seenFiringIDs.isEmpty)
+        XCTAssertTrue(store.loadRelayShownPushes().isEmpty)
+
+        await manager.reconcileMonitoredServers()
+        XCTAssertEqual(recordedBadges, [3, 1, 0])
+        XCTAssertEqual(Set(removedDeliveredIDs.last ?? []), ["notif-lab", "notif-resolved"])
+        XCTAssertTrue(postedTitles.isEmpty)
+    }
+
+    @MainActor
+    func testProcessServerSnapshotsPrunesRemovedAndPreservesMutedHistoryWithoutFalseAlerts() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+
+        let deletedID = UUID()
+        let deletedServer = ServerProfile(id: deletedID, name: "Removed", baseURL: "https://old.example.com", alertsEnabled: true)
+        let unmonitored = ServerProfile(name: "Unmonitored", baseURL: "https://muted.example.com", alertsEnabled: false)
+        let monitored = ServerProfile(name: "Monitored", baseURL: "https://live.example.com", alertsEnabled: true)
+        store.upsertServer(unmonitored, token: "tok-u", makeActive: true)
+        store.upsertServer(monitored, token: "tok-m")
+
+        // Seed stale firing IDs from a deleted server, a muted server, and a monitored server.
+        store.saveNotificationPreferences(NotificationPreferences(
+            enabled: true,
+            notifyOnResolved: true,
+            lastCheckedAt: Date().addingTimeInterval(-300),
+            seenFiringIDs: [
+                "\(deletedID.uuidString)::ghost-1",
+                "\(unmonitored.id.uuidString)::muted-1",
+                "\(monitored.id.uuidString)::live-1",
+                "\(monitored.id.uuidString)::live-2",
+            ]
+        ))
+
+        var recordedBadges: [Int] = []
+        var postedTitles: [String] = []
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: { .init(authorized: true, canBadge: true) },
+            setBadgeCount: { recordedBadges.append($0) },
+            fetchDeliveredNotifications: { [] },
+            removeDeliveredNotifications: { _ in },
+            fetchRelayedAlerts: { RelayedAlerts() },
+            postNotification: { _, title, _, _, _, _ in postedTitles.append(title) }
+        )
+
+        func makeAlert(_ id: String) -> GrafanaActiveAlert {
+            GrafanaActiveAlert(
+                id: id, name: id, summary: "", description: "", severity: .critical, state: "active",
+                source: "Grafana", startsAt: nil, labels: [:], annotations: [:], generatorURL: nil
+            )
+        }
+
+        // Deleted server is pruned and ignored; muted server is excluded from the badge while
+        // keeping its firing history; monitored server with partial failure retains its alerts.
+        await manager.processServerSnapshots([
+            (server: deletedServer, snapshot: AlertsSnapshot(activeAlerts: [makeAlert("ghost-1")], rules: [])),
+            (server: monitored, snapshot: AlertsSnapshot(activeAlerts: [], rules: [], failedSources: ["Grafana"])),
+        ], runID: manager.beginPoll(), announceNew: true)
+
+        XCTAssertEqual(recordedBadges, [2])
+        XCTAssertEqual(
+            Set(store.loadNotificationPreferences().seenFiringIDs),
+            ["\(unmonitored.id.uuidString)::muted-1", "\(monitored.id.uuidString)::live-1", "\(monitored.id.uuidString)::live-2"]
+        )
+        XCTAssertTrue(postedTitles.isEmpty, "Pruning removed/muted servers must not post resolved notifications")
+
+        // Turning off alertsEnabled drops the server from the badge while preserving its history.
+        var disabled = monitored
+        disabled.alertsEnabled = false
+        store.upsertServer(disabled, makeActive: false)
+        await manager.reconcileMonitoredServers()
+        XCTAssertEqual(recordedBadges, [2, 0])
+
+        // Re-enabling alertsEnabled does not re-announce live-1 (still firing), and reports live-2 resolved.
+        var reenabled = disabled
+        reenabled.alertsEnabled = true
+        store.upsertServer(reenabled, makeActive: false)
+        await manager.processServerSnapshots([
+            (server: reenabled, snapshot: AlertsSnapshot(activeAlerts: [makeAlert("live-1")], rules: [])),
+        ], runID: manager.beginPoll(), announceNew: true)
+
+        XCTAssertEqual(recordedBadges, [2, 0, 1])
+        XCTAssertEqual(postedTitles, ["Alert Resolved"])
+    }
+
+    @MainActor
+    func testCancelledOrSupersededPollDoesNotResurrectRemovedAlertsOrOverwriteNewerPoll() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+
+        let serverA = ServerProfile(name: "Server A", baseURL: "https://a.example.com", alertsEnabled: true)
+        let serverB = ServerProfile(name: "Server B", baseURL: "https://b.example.com", alertsEnabled: true)
+        store.upsertServer(serverA, token: "tok-a", makeActive: true)
+        store.upsertServer(serverB, token: "tok-b")
+        store.saveNotificationPreferences(NotificationPreferences(
+            enabled: true,
+            notifyOnResolved: true,
+            lastCheckedAt: Date().addingTimeInterval(-300),
+            seenFiringIDs: ["\(serverB.id.uuidString)::b1"]
+        ))
+
+        func makeAlert(_ id: String) -> GrafanaActiveAlert {
+            GrafanaActiveAlert(
+                id: id, name: id, summary: "", description: "", severity: .critical, state: "active",
+                source: "Grafana", startsAt: nil, labels: [:], annotations: [:], generatorURL: nil
+            )
+        }
+
+        let settingsGate = AlertTestGate<AlertNotificationManager.NotificationDeliverySettings>()
+        var pauseNextSettingsFetch = true
+        var recordedBadges: [Int] = []
+        var postedTitles: [String] = []
+
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: {
+                if pauseNextSettingsFetch {
+                    pauseNextSettingsFetch = false
+                    return await settingsGate.pause()
+                }
+                return .init(authorized: true, canBadge: true)
+            },
+            setBadgeCount: { recordedBadges.append($0) },
+            fetchDeliveredNotifications: { [] },
+            removeDeliveredNotifications: { _ in },
+            fetchRelayedAlerts: { RelayedAlerts() },
+            postNotification: { _, title, _, _, _, _ in postedTitles.append(title) }
+        )
+
+        // Part 1: Cancelled poll for A and B must not post A's alert or overwrite a newer poll for B.
+        let cancelledPoll = Task { @MainActor in
+            await manager.processServerSnapshots([
+                (server: serverA, snapshot: AlertsSnapshot(activeAlerts: [makeAlert("a1")], rules: [])),
+                (server: serverB, snapshot: AlertsSnapshot(activeAlerts: [makeAlert("b1")], rules: [])),
+            ], runID: manager.beginPoll(), announceNew: true)
+        }
+        await settingsGate.waitUntilPaused()
+
+        cancelledPoll.cancel()
+        store.removeServer(id: serverA.id)
+        await manager.reconcileMonitoredServers()
+        await manager.processServerSnapshots([
+            (server: serverB, snapshot: AlertsSnapshot(activeAlerts: [makeAlert("b1"), makeAlert("b2")], rules: [])),
+        ], runID: manager.beginPoll(), announceNew: false)
+
+        settingsGate.resume(returning: .init(authorized: true, canBadge: true))
+        await cancelledPoll.value
+
+        XCTAssertTrue(postedTitles.isEmpty, "Cancelled poll must not post alerts for deleted server A")
+        XCTAssertEqual(
+            Set(store.loadNotificationPreferences().seenFiringIDs),
+            ["\(serverB.id.uuidString)::b1", "\(serverB.id.uuidString)::b2"]
+        )
+        XCTAssertEqual(recordedBadges.last, 2)
+
+        // A foreground poll clears B while the older background poll is still waiting for A.
+        store.upsertServer(serverA, token: "tok-a")
+        let fetchGate = AlertTestGate<Void>()
+        let olderRunID = manager.beginPoll()
+        let olderPoll = Task { @MainActor in
+            await fetchGate.pause()
+            await manager.processServerSnapshots([
+                (server: serverA, snapshot: AlertsSnapshot(activeAlerts: [makeAlert("a2")], rules: [])),
+                (server: serverB, snapshot: AlertsSnapshot(activeAlerts: [makeAlert("stale")], rules: [])),
+            ], runID: olderRunID, announceNew: false)
+        }
+        await fetchGate.waitUntilPaused()
+
+        await manager.processServerSnapshots([
+            (server: serverB, snapshot: AlertsSnapshot(activeAlerts: [], rules: [])),
+        ], runID: manager.beginPoll(), announceNew: false)
+
+        fetchGate.resume(returning: ())
+        await olderPoll.value
+
+        XCTAssertTrue(postedTitles.isEmpty, "Superseded poll must not post stale alerts or false resolves")
+        XCTAssertEqual(store.loadNotificationPreferences().seenFiringIDs, ["\(serverA.id.uuidString)::a2"])
+        XCTAssertEqual(recordedBadges.last, 1)
+    }
+
+    @MainActor
+    func testCancelledPostLeavesOtherServersAlertsAvailableForTheNextPoll() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let serverA = ServerProfile(name: "Server A", baseURL: "https://a.example.com", alertsEnabled: true)
+        let serverB = ServerProfile(name: "Server B", baseURL: "https://b.example.com", alertsEnabled: true)
+        store.upsertServer(serverA)
+        store.upsertServer(serverB)
+        store.saveNotificationPreferences(.init(enabled: true, lastCheckedAt: .distantPast))
+
+        let postGate = AlertTestGate<Void>()
+        var delivered: [UUID] = []
+        var badge = 0
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: { .init(authorized: true, canBadge: true) },
+            setBadgeCount: { badge = $0 },
+            fetchRelayedAlerts: { RelayedAlerts() },
+            postNotification: { _, _, _, _, serverID, _ in
+                if serverID == serverA.id {
+                    await postGate.pause()
+                    try Task.checkCancellation()
+                }
+                if let serverID { delivered.append(serverID) }
+            }
+        )
+        let a = alertSnapshot("a")
+        let b = alertSnapshot("b")
+        let cancelled = Task {
+            await manager.processServerSnapshots([(serverA, a), (serverB, b)], runID: manager.beginPoll())
+        }
+        await postGate.waitUntilPaused()
+
+        XCTAssertTrue(store.loadNotificationPreferences().seenFiringIDs.isEmpty)
+        cancelled.cancel()
+        await Task.detached {
+            store.applySyncedServers([serverB], removedIDs: [serverA.id])
+        }.value
+        postGate.resume(returning: ())
+        await cancelled.value
+
+        await manager.processServerSnapshots([(serverB, b)], runID: manager.beginPoll(), announceNew: false)
+        XCTAssertTrue(store.loadNotificationPreferences().seenFiringIDs.isEmpty)
+        await manager.processServerSnapshots([(serverB, b)], runID: manager.beginPoll())
+        XCTAssertEqual(delivered, [serverB.id])
+        XCTAssertEqual(store.loadNotificationPreferences().seenFiringIDs, ["\(serverB.id.uuidString)::b"])
+        XCTAssertEqual(badge, 1)
+    }
+
+    @MainActor
+    func testSuccessivePollsDoNotDuplicateAnInFlightPostOrAnnounceAResolvedAlert() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let server = ServerProfile(name: "Grafana", baseURL: "https://grafana.example.com", alertsEnabled: true)
+        store.upsertServer(server)
+        store.saveNotificationPreferences(.init(enabled: true, lastCheckedAt: .distantPast))
+
+        let postGate = AlertTestGate<Void>()
+        var posted: [String] = []
+        var badge = 0
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: { .init(authorized: true, canBadge: true) },
+            setBadgeCount: { badge = $0 },
+            fetchRelayedAlerts: { RelayedAlerts() },
+            postNotification: { id, _, _, _, _, _ in
+                posted.append(id)
+                if posted.count == 1 { await postGate.pause() }
+            }
+        )
+        let both = alertSnapshot("first", "second")
+        let first = alertSnapshot("first")
+        let oldPoll = Task {
+            await manager.processServerSnapshots([(server, both)], runID: manager.beginPoll())
+        }
+        await postGate.waitUntilPaused()
+
+        await manager.processServerSnapshots([(server, first)], runID: manager.beginPoll())
+        XCTAssertEqual(badge, 1)
+        postGate.resume(returning: ())
+        await oldPoll.value
+
+        let key = "\(server.id.uuidString)::first"
+        XCTAssertEqual(posted, ["alert-fire-\(key)"])
+        XCTAssertEqual(store.loadNotificationPreferences().seenFiringIDs, [key])
+        XCTAssertEqual(badge, 1)
+    }
+
+    @MainActor
+    func testReviewResolvedNoticeSurvivesNewerPollDuringFiringPost() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let server = ServerProfile(name: "Grafana", baseURL: "https://grafana.example.com", alertsEnabled: true)
+        store.upsertServer(server)
+        let x = "\(server.id.uuidString)::x"
+        let z = "\(server.id.uuidString)::z"
+        store.saveNotificationPreferences(.init(enabled: true, lastCheckedAt: .distantPast, seenFiringIDs: [x]))
+
+        let postGate = AlertTestGate<Void>()
+        var posted: [String] = []
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: { .init(authorized: true, canBadge: true) },
+            setBadgeCount: { _ in },
+            removeDeliveredNotifications: { _ in },
+            fetchRelayedAlerts: { RelayedAlerts() },
+            postNotification: { id, title, _, _, _, _ in
+                if id == "alert-fire-\(z)" && !posted.contains(id) { await postGate.pause() }
+                posted.append(id.hasPrefix("alert-resolved-") ? title : id)
+            }
+        )
+
+        // Poll A sees x resolve and z fire, and stalls while posting z.
+        let pollA = Task {
+            await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        }
+        await postGate.waitUntilPaused()
+
+        // Poll B commits the same state while A's post is still in flight.
+        await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        postGate.resume(returning: ())
+        await pollA.value
+
+        XCTAssertEqual(posted.filter { $0 == "Alert Resolved" }.count, 1)
+        XCTAssertEqual(posted.filter { $0 == "alert-fire-\(z)" }.count, 1)
+        XCTAssertEqual(posted.count, 2)
+        XCTAssertEqual(store.loadNotificationPreferences().seenFiringIDs, [z])
+
+        // Nothing is left to announce afterwards.
+        await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        XCTAssertEqual(posted.count, 2)
+    }
+
+    @MainActor
+    func testReviewResolvedNoticeSurvivesCancelledPollDuringFiringPost() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let server = ServerProfile(name: "Grafana", baseURL: "https://grafana.example.com", alertsEnabled: true)
+        store.upsertServer(server)
+        let x = "\(server.id.uuidString)::x"
+        let z = "\(server.id.uuidString)::z"
+        store.saveNotificationPreferences(.init(enabled: true, lastCheckedAt: .distantPast, seenFiringIDs: [x]))
+
+        let postGate = AlertTestGate<Void>()
+        var stallFirePost = true
+        var posted: [String] = []
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: { .init(authorized: true, canBadge: true) },
+            setBadgeCount: { _ in },
+            removeDeliveredNotifications: { _ in },
+            fetchRelayedAlerts: { RelayedAlerts() },
+            postNotification: { id, title, _, _, _, _ in
+                if id == "alert-fire-\(z)" && stallFirePost {
+                    stallFirePost = false
+                    await postGate.pause()
+                }
+                posted.append(id.hasPrefix("alert-resolved-") ? title : id)
+            }
+        )
+
+        // A pull-to-refresh cancels poll A while it posts z; A must not take x's notice with it.
+        let pollA = Task {
+            await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        }
+        await postGate.waitUntilPaused()
+        pollA.cancel()
+        postGate.resume(returning: ())
+        await pollA.value
+
+        XCTAssertEqual(posted, ["alert-fire-\(z)"], "The cancelled poll posts no resolved notice itself")
+        XCTAssertEqual(store.loadNotificationPreferences().seenFiringIDs, [z])
+
+        // The refresh that replaced it announces x once.
+        await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        XCTAssertEqual(posted, ["alert-fire-\(z)", "Alert Resolved"])
+
+        await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        XCTAssertEqual(posted, ["alert-fire-\(z)", "Alert Resolved"])
+    }
+
+    @MainActor
+    func testReviewPendingResolvedNoticeIsDroppedWhenResolvedNoticesAreTurnedOff() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let server = ServerProfile(name: "Grafana", baseURL: "https://grafana.example.com", alertsEnabled: true)
+        store.upsertServer(server)
+        let x = "\(server.id.uuidString)::x"
+        let z = "\(server.id.uuidString)::z"
+        store.saveNotificationPreferences(.init(enabled: true, lastCheckedAt: .distantPast, seenFiringIDs: [x]))
+
+        let postGate = AlertTestGate<Void>()
+        var stallFirePost = true
+        var posted: [String] = []
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: { .init(authorized: true, canBadge: true) },
+            setBadgeCount: { _ in },
+            removeDeliveredNotifications: { _ in },
+            fetchRelayedAlerts: { RelayedAlerts() },
+            postNotification: { id, title, _, _, _, _ in
+                if id == "alert-fire-\(z)" && stallFirePost {
+                    stallFirePost = false
+                    await postGate.pause()
+                }
+                posted.append(id.hasPrefix("alert-resolved-") ? title : id)
+            }
+        )
+
+        // Poll A is cancelled while it posts z, so x's resolve stays pending.
+        let pollA = Task {
+            await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        }
+        await postGate.waitUntilPaused()
+        pollA.cancel()
+        postGate.resume(returning: ())
+        await pollA.value
+        XCTAssertEqual(posted, ["alert-fire-\(z)"])
+
+        // Resolved notices go off and on again between polls; the old resolve isn't announced later.
+        manager.setNotifyOnResolved(false)
+        manager.setNotifyOnResolved(true)
+
+        await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        XCTAssertEqual(posted, ["alert-fire-\(z)"])
+    }
+
+    @MainActor
+    func testReviewResolvedNoticeSurvivesRefreshThatRunsDuringCancelledFiringPost() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let server = ServerProfile(name: "Grafana", baseURL: "https://grafana.example.com", alertsEnabled: true)
+        store.upsertServer(server)
+        let x = "\(server.id.uuidString)::x"
+        let z = "\(server.id.uuidString)::z"
+        store.saveNotificationPreferences(.init(enabled: true, lastCheckedAt: .distantPast, seenFiringIDs: [x]))
+
+        let postGate = AlertTestGate<Void>()
+        var stallFirePost = true
+        var posted: [String] = []
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: { .init(authorized: true, canBadge: true) },
+            setBadgeCount: { _ in },
+            removeDeliveredNotifications: { _ in },
+            fetchRelayedAlerts: { RelayedAlerts() },
+            postNotification: { id, title, _, _, _, _ in
+                if id == "alert-fire-\(z)" && stallFirePost {
+                    stallFirePost = false
+                    await postGate.pause()
+                    try Task.checkCancellation()
+                }
+                posted.append(id.hasPrefix("alert-resolved-") ? title : id)
+            }
+        )
+
+        let pollA = Task {
+            await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        }
+        await postGate.waitUntilPaused()
+        pollA.cancel()
+
+        // The replacing refresh runs to the end while A's cancelled post is still in flight.
+        await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        XCTAssertEqual(posted, ["Alert Resolved"])
+
+        postGate.resume(returning: ())
+        await pollA.value
+        XCTAssertEqual(posted, ["Alert Resolved"], "A's post was cancelled, so z waits for the next poll")
+
+        await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        XCTAssertEqual(posted, ["Alert Resolved", "alert-fire-\(z)"])
+        XCTAssertEqual(store.loadNotificationPreferences().seenFiringIDs, [z])
+    }
+
+    @MainActor
+    func testReviewInFlightFiringPostIsWithdrawnWhenNewerPollResolvesIt() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let server = ServerProfile(name: "Grafana", baseURL: "https://grafana.example.com", alertsEnabled: true)
+        store.upsertServer(server)
+        store.saveNotificationPreferences(.init(enabled: true, lastCheckedAt: .distantPast))
+        let z = "\(server.id.uuidString)::z"
+
+        let postGate = AlertTestGate<Void>()
+        var posted: [String] = []
+        var removed: [[String]] = []
+        var badge = -1
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: { .init(authorized: true, canBadge: true) },
+            setBadgeCount: { badge = $0 },
+            removeDeliveredNotifications: { removed.append($0) },
+            fetchRelayedAlerts: { RelayedAlerts() },
+            postNotification: { id, _, _, _, _, _ in
+                if posted.isEmpty { await postGate.pause() }
+                posted.append(id)
+            }
+        )
+
+        let pollA = Task {
+            await manager.processServerSnapshots([(server, alertSnapshot("z"))], runID: manager.beginPoll())
+        }
+        await postGate.waitUntilPaused()
+
+        // A newer poll sees z resolve before A's banner is delivered.
+        await manager.processServerSnapshots([(server, alertSnapshot())], runID: manager.beginPoll())
+        XCTAssertTrue(removed.isEmpty)
+        postGate.resume(returning: ())
+        await pollA.value
+
+        XCTAssertEqual(posted, ["alert-fire-\(z)"], "z was never seen, so it gets no resolved notice")
+        XCTAssertEqual(removed, [["alert-fire-\(z)"]])
+        XCTAssertTrue(store.loadNotificationPreferences().seenFiringIDs.isEmpty)
+        XCTAssertEqual(badge, 0)
+    }
+
+    @MainActor
+    func testReconcileDoesNotRemoveServerRestoredByDetachedSyncDuringBadgeUpdate() async {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let restored = ServerProfile(name: "Restored", baseURL: "https://restored.example.com", alertsEnabled: true)
+        let active = ServerProfile(name: "Active", baseURL: "https://active.example.com", alertsEnabled: true)
+        let removedID = UUID()
+        store.upsertServer(active, makeActive: true)
+        store.saveNotificationPreferences(.init(enabled: true))
+
+        let badgeGate = AlertTestGate<Void>()
+        var removed: [[String]] = []
+        var recordedBadges: [Int] = []
+        let manager = AlertNotificationManager(
+            store: store,
+            fetchSettings: { .init(authorized: true, canBadge: true) },
+            setBadgeCount: { count in
+                recordedBadges.append(count)
+                if recordedBadges.count == 1 { await badgeGate.pause() }
+            },
+            fetchDeliveredNotifications: { [
+                .init(identifier: "push-restored", serverID: restored.id.uuidString),
+                .init(identifier: "push-removed", serverID: removedID.uuidString),
+            ] },
+            removeDeliveredNotifications: { removed.append($0) }
+        )
+        let reconcile = Task { await manager.reconcileMonitoredServers() }
+        await badgeGate.waitUntilPaused()
+
+        // Publish new firing history while the badge update is suspended, then apply the
+        // detached cloud merge while reconciliation still has an earlier delivered list.
+        let firingKey = "\(active.id.uuidString)::new"
+        let checkedAt = Date()
+        store.updateNotificationPreferences {
+            $0.seenFiringIDs = ["\(removedID.uuidString)::old", firingKey]
+            $0.lastCheckedAt = checkedAt
+            $0.notifyOnResolved = false
+        }
+        await Task.detached {
+            store.applySyncedServers([active, restored], removedIDs: [removedID])
+        }.value
+        store.recordRelayShownPush(.init(serverID: restored.id.uuidString, status: "firing", names: ["DiskFull"], date: checkedAt))
+        store.recordRelayShownPush(.init(serverID: removedID.uuidString, status: "firing", names: ["OldAlert"], date: checkedAt))
+        badgeGate.resume(returning: ())
+        await reconcile.value
+
+        XCTAssertEqual(removed, [["push-removed"]])
+        XCTAssertEqual(store.loadRelayShownPushes().map(\.serverID), [restored.id.uuidString])
+        XCTAssertEqual(store.loadNotificationPreferences(), .init(
+            enabled: true, notifyOnResolved: false, lastCheckedAt: checkedAt, seenFiringIDs: [firingKey]
+        ))
+        XCTAssertEqual(recordedBadges, [0, 1])
+    }
+
+    func testRelayHistoryPrunesLegacyAndIndividualKeychainRecords() throws {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        let store = CredentialStore(service: suiteName, suiteName: suiteName)
+        let writer = CredentialStore(service: suiteName, suiteName: "\(suiteName).writer")
+        defer {
+            store.clearAll()
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+            UserDefaults.standard.removePersistentDomain(forName: "\(suiteName).writer")
+        }
+
+        let date = Date()
+        let removed = RelayShownPush(serverID: UUID().uuidString, status: "firing", names: ["old"], date: date)
+        let kept = RelayShownPush(
+            serverID: UUID().uuidString, status: "firing", names: ["legacy"], date: date.addingTimeInterval(1)
+        )
+        let new = RelayShownPush(serverID: kept.serverID, status: "firing", names: ["new"], date: date.addingTimeInterval(2))
+        let legacyItem: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: suiteName,
+            kSecAttrAccount as String: "girafana-relay-shown-v1",
+            kSecValueData as String: try JSONEncoder().encode([removed, kept]),
+        ]
+        XCTAssertEqual(SecItemAdd(legacyItem as CFDictionary, nil), errSecSuccess)
+
+        writer.recordRelayShownPush(removed)
+        writer.recordRelayShownPush(new)
+        // `removed` is both in the legacy array and recorded on its own; it's read once.
+        XCTAssertEqual(store.loadRelayShownPushes(), [removed, kept, new])
+        store.pruneRelayShownPushes(keepingServerIDs: [kept.serverID])
+        XCTAssertEqual(store.loadRelayShownPushes(), [kept, new])
+    }
+
+    func testRelayHistoryMigratesLegacyArrayAndDeletesUndecodableItems() throws {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        let store = CredentialStore(service: suiteName, suiteName: suiteName)
+        defer {
+            store.clearAll()
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+        }
+        func itemExists(_ account: String) -> Bool {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: suiteName,
+                kSecAttrAccount as String: account,
+            ]
+            return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+        }
+
+        let legacyAccount = "girafana-relay-shown-v1"
+        let fresh = RelayShownPush(serverID: UUID().uuidString, status: "firing", names: ["fresh"], date: Date())
+        let stale = RelayShownPush(
+            serverID: fresh.serverID, status: "firing", names: ["stale"], date: Date().addingTimeInterval(-3 * 24 * 3600)
+        )
+        func addLegacy(_ pushes: [RelayShownPush]) throws {
+            let item: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: suiteName,
+                kSecAttrAccount as String: legacyAccount,
+                kSecValueData as String: try JSONEncoder().encode(pushes),
+            ]
+            XCTAssertEqual(SecItemAdd(item as CFDictionary, nil), errSecSuccess)
+        }
+
+        // The legacy array moves to one item per entry, so its age can't make history disappear.
+        let older = RelayShownPush(
+            serverID: fresh.serverID, status: "resolved", names: ["older"], date: Date().addingTimeInterval(-3600)
+        )
+        try addLegacy([stale, older, fresh])
+        XCTAssertEqual(store.loadRelayShownPushes(), [older, fresh])
+        XCTAssertFalse(itemExists(legacyAccount))
+        XCTAssertEqual(store.loadRelayShownPushes(), [older, fresh], "Migrated entries are still read")
+
+        // Migrating the same entries again (a retry after a partial copy, or the extension at the
+        // same time) adds no duplicates, not even in the Keychain.
+        func historyItemCount() -> Int {
+            var result: AnyObject?
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: suiteName,
+                kSecAttrGeneric as String: Data(legacyAccount.utf8),
+                kSecReturnAttributes as String: true,
+                kSecMatchLimit as String: kSecMatchLimitAll,
+            ]
+            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return 0 }
+            return (result as? [[String: Any]])?.count ?? 0
+        }
+        XCTAssertEqual(historyItemCount(), 3)
+        try addLegacy([older, fresh])
+        XCTAssertEqual(store.loadRelayShownPushes(), [older, fresh])
+        XCTAssertEqual(historyItemCount(), 3)
+        store.recordRelayShownPush(fresh)
+        XCTAssertEqual(store.loadRelayShownPushes(), [older, fresh])
+
+        // An old entry that no longer counts is still kept until normal pruning ages it out.
+        store.clearAll()
+        try addLegacy([stale])
+        XCTAssertEqual(store.loadRelayShownPushes(), [stale])
+        XCTAssertFalse(itemExists(legacyAccount))
+
+        // A legacy array that can't be read is deleted.
+        store.clearAll()
+        XCTAssertEqual(SecItemAdd([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: suiteName,
+            kSecAttrAccount as String: legacyAccount,
+            kSecValueData as String: Data("not json".utf8),
+        ] as CFDictionary, nil), errSecSuccess)
+        XCTAssertEqual(store.loadRelayShownPushes(), [])
+        XCTAssertFalse(itemExists(legacyAccount))
+
+        // An individual item that cannot be decoded is deleted when history is cleaned up.
+        store.clearAll()
+        let brokenAccount = "\(legacyAccount).broken"
+        let broken: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: suiteName,
+            kSecAttrAccount as String: brokenAccount,
+            kSecAttrGeneric as String: Data(legacyAccount.utf8),
+            kSecValueData as String: Data("not json".utf8),
+        ]
+        XCTAssertEqual(SecItemAdd(broken as CFDictionary, nil), errSecSuccess)
+        store.recordRelayShownPush(fresh)
+        XCTAssertFalse(itemExists(brokenAccount))
+        XCTAssertEqual(store.loadRelayShownPushes(), [fresh])
+    }
+
+    func testClearAllAndSyncedRemovalPruneSeenFiringIDs() {
+        let suiteName = "app.girafana.tests.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+
+        let prod = ServerProfile(name: "Production", baseURL: "https://prod.example.com", alertsEnabled: true)
+        let staging = ServerProfile(name: "Staging", baseURL: "https://staging.example.com", alertsEnabled: true)
+        store.upsertServer(prod, token: "a", makeActive: true)
+        store.upsertServer(staging, token: "b")
+        store.saveNotificationPreferences(NotificationPreferences(
+            enabled: true,
+            notifyOnResolved: false,
+            lastCheckedAt: Date(),
+            seenFiringIDs: ["\(prod.id.uuidString)::p1", "\(staging.id.uuidString)::s1"]
+        ))
+
+        // Removing prod via iCloud sync drops prod's firing IDs while keeping staging's.
+        store.applySyncedServers([staging], removedIDs: [prod.id])
+        XCTAssertEqual(store.loadNotificationPreferences().seenFiringIDs, ["\(staging.id.uuidString)::s1"])
+
+        // clearAll clears seenFiringIDs and lastCheckedAt while preserving user notification preferences.
+        store.clearAll()
+        let prefs = store.loadNotificationPreferences()
+        XCTAssertTrue(prefs.enabled)
+        XCTAssertFalse(prefs.notifyOnResolved)
+        XCTAssertNil(prefs.lastCheckedAt)
+        XCTAssertTrue(prefs.seenFiringIDs.isEmpty)
+    }
+}
+
+private func alertSnapshot(_ ids: String...) -> AlertsSnapshot {
+    AlertsSnapshot(activeAlerts: ids.map { id in
+        GrafanaActiveAlert(
+            id: id, name: id, summary: "", description: "", severity: .critical, state: "active",
+            source: "Grafana", startsAt: nil, labels: [:], annotations: [:], generatorURL: nil
+        )
+    }, rules: [])
+}
+
+@MainActor
+private final class AlertTestGate<Value: Sendable> {
+    private let ready = XCTestExpectation(description: "Operation reached the test gate")
+    private var continuation: CheckedContinuation<Value, Never>?
+
+    func pause() async -> Value {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            ready.fulfill()
+        }
+    }
+
+    func waitUntilPaused() async {
+        let result = await XCTWaiter.fulfillment(of: [ready], timeout: 5)
+        XCTAssertEqual(result, .completed)
+    }
+
+    func resume(returning value: Value) {
+        continuation?.resume(returning: value)
+        continuation = nil
+    }
+}
+
+private final class StubAlertsURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var responses: [String: (Int, String)] = [:]
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url?.path ?? ""
+        let (status, body) = Self.responses[path] ?? (404, "")
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}

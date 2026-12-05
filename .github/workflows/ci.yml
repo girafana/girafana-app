@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer push to the same branch or PR cancels the run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test
+    # GitHub's own macOS runner, so a pull request from a fork never runs on our machines.
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build iOS, macOS and tvOS, run unit tests
+        run: scripts/ci.sh
+        env:
+          # Outside the checkout, so the build products don't end up in it.
+          DERIVED_DATA: ${{ runner.workspace }}/DerivedData
