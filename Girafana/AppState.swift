@@ -1279,7 +1279,11 @@ final class AppState {
                    self.activeServerID == targetServerID,
                    self.activeRefreshGeneration == generation
                 {
+                    #if os(tvOS)
+                    self.lastError = TVServerError.message(for: error)
+                    #else
                     self.lastError = error.localizedDescription
+                    #endif
                 }
             }
         }

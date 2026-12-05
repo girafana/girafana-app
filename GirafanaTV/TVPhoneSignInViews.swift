@@ -289,7 +289,7 @@ extension AppState {
                 }
                 results.append(.init(id: server.id, name: name, error: nil))
             } catch {
-                results.append(.init(id: server.id, name: name, error: Task.isCancelled ? tookTooLong : error.localizedDescription))
+                results.append(.init(id: server.id, name: name, error: Task.isCancelled ? tookTooLong : TVServerError.message(for: error)))
             }
         }
 
