@@ -100,7 +100,8 @@ struct DashboardsView: View {
                             if let selected = selectedSplitDashboard ?? defaultDashboard {
                                 DashboardDetailView(
                                     summary: selected,
-                                    initialSnapshot: appState.cachedDashboard(for: selected.uid)
+                                    initialSnapshot: appState.cachedDashboard(for: selected.uid),
+                                    initialConnectionRevision: appState.connectionRevision(for: appState.activeServerID)
                                 )
                             } else {
                                 ContentUnavailableView(

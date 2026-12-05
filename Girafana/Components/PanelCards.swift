@@ -34,7 +34,7 @@ struct InspectedTableRow: Identifiable, Hashable {
 // MARK: - 1. Stat Card (Single KPI + Optional Inline Sparkline, or Multi-Series Status List)
 
 struct StatPanelCard: View, Equatable {
-    var scopeID: String = ""
+    var pinConfig: PinnedPanelConfig? = nil
     let title: String
     let data: PanelRenderData?
     let metrics: DisplayMetrics
@@ -42,7 +42,7 @@ struct StatPanelCard: View, Equatable {
     let onTogglePin: () -> Void
 
     nonisolated static func == (lhs: StatPanelCard, rhs: StatPanelCard) -> Bool {
-        lhs.scopeID == rhs.scopeID
+        lhs.pinConfig == rhs.pinConfig
             && lhs.title == rhs.title
             && lhs.data == rhs.data
             && lhs.metrics == rhs.metrics
@@ -192,7 +192,7 @@ struct StatPanelCard: View, Equatable {
 // MARK: - 2. Radial Arc Gauge Card
 
 struct GaugePanelCard: View, Equatable {
-    var scopeID: String = ""
+    var pinConfig: PinnedPanelConfig? = nil
     let title: String
     let data: PanelRenderData?
     let metrics: DisplayMetrics
@@ -202,7 +202,7 @@ struct GaugePanelCard: View, Equatable {
     @State private var cardWidth: CGFloat = 340
 
     nonisolated static func == (lhs: GaugePanelCard, rhs: GaugePanelCard) -> Bool {
-        lhs.scopeID == rhs.scopeID
+        lhs.pinConfig == rhs.pinConfig
             && lhs.title == rhs.title
             && lhs.data == rhs.data
             && lhs.metrics == rhs.metrics
@@ -308,7 +308,7 @@ struct GaugePanelCard: View, Equatable {
 // MARK: - 3. Horizontal Bar Gauge Card
 
 struct BarGaugePanelCard: View, Equatable {
-    var scopeID: String = ""
+    var pinConfig: PinnedPanelConfig? = nil
     let title: String
     let data: PanelRenderData?
     let metrics: DisplayMetrics
@@ -316,7 +316,7 @@ struct BarGaugePanelCard: View, Equatable {
     let onTogglePin: () -> Void
 
     nonisolated static func == (lhs: BarGaugePanelCard, rhs: BarGaugePanelCard) -> Bool {
-        lhs.scopeID == rhs.scopeID
+        lhs.pinConfig == rhs.pinConfig
             && lhs.title == rhs.title
             && lhs.data == rhs.data
             && lhs.metrics == rhs.metrics
@@ -394,7 +394,7 @@ struct BarGaugePanelCard: View, Equatable {
 // MARK: - 4. Pie / Donut Chart Card (Swift Charts SectorMark)
 
 struct PieChartPanelCard: View, Equatable {
-    var scopeID: String = ""
+    var pinConfig: PinnedPanelConfig? = nil
     let title: String
     let data: PanelRenderData?
     let metrics: DisplayMetrics
@@ -404,7 +404,7 @@ struct PieChartPanelCard: View, Equatable {
     @State private var useHorizontalLayout = false
 
     nonisolated static func == (lhs: PieChartPanelCard, rhs: PieChartPanelCard) -> Bool {
-        lhs.scopeID == rhs.scopeID
+        lhs.pinConfig == rhs.pinConfig
             && lhs.title == rhs.title
             && lhs.data == rhs.data
             && lhs.metrics == rhs.metrics
@@ -528,7 +528,7 @@ struct PieChartPanelCard: View, Equatable {
 // MARK: - 5. Time Series Card (Interactive Swift Charts)
 
 struct TimeSeriesPanelCard: View, Equatable {
-    let scopeID: String
+    let pinConfig: PinnedPanelConfig?
     let title: String
     let data: PanelRenderData?
     let metrics: DisplayMetrics
@@ -541,7 +541,7 @@ struct TimeSeriesPanelCard: View, Equatable {
     @State private var liveChartHeight: CGFloat?
 
     init(
-        scopeID: String = "",
+        pinConfig: PinnedPanelConfig? = nil,
         title: String,
         data: PanelRenderData?,
         metrics: DisplayMetrics,
@@ -551,7 +551,7 @@ struct TimeSeriesPanelCard: View, Equatable {
         onCommitChartHeight: ((CGFloat?) -> Void)? = nil,
         onTogglePin: @escaping () -> Void
     ) {
-        self.scopeID = scopeID
+        self.pinConfig = pinConfig
         self.title = title
         self.data = data
         self.metrics = metrics
@@ -563,7 +563,7 @@ struct TimeSeriesPanelCard: View, Equatable {
     }
 
     nonisolated static func == (lhs: TimeSeriesPanelCard, rhs: TimeSeriesPanelCard) -> Bool {
-        lhs.scopeID == rhs.scopeID
+        lhs.pinConfig == rhs.pinConfig
             && lhs.title == rhs.title
             && lhs.data == rhs.data
             && lhs.metrics == rhs.metrics

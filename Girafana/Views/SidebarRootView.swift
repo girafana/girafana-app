@@ -194,7 +194,8 @@ struct SidebarRootView: View {
                     DashboardDetailView(
                         summary: summary,
                         serverID: pinned.serverID,
-                        initialSnapshot: appState.cachedDashboard(for: summary.uid, serverID: pinned.serverID)
+                        initialSnapshot: appState.cachedDashboard(for: summary.uid, serverID: pinned.serverID),
+                        initialConnectionRevision: appState.connectionRevision(for: pinned.serverID)
                     )
                 }
             } else {

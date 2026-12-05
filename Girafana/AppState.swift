@@ -99,13 +99,22 @@ final class AppState {
     private var lastAlertsRefreshByServer: [UUID: Date] = [:]
     private var cachedPrometheusUIDsByServer: [UUID: [String]] = [:]
     private var layoutSaveTask: Task<Void, Never>?
+    /// Observable per-server & global connection revisions. Incremented whenever a server's
+    /// endpoint, auth settings, headers, or credentials change, or when caches are cleared, so
+    /// open `DashboardDetailView`s re-fetch the dashboard document under the new connection.
+    private(set) var serverConnectionRevisions: [UUID: Int] = [:]
+    private(set) var globalConnectionRevision: Int = 0
+    @ObservationIgnored private var connectionRevisionCounter: Int = 0
+    @ObservationIgnored private var cacheSequence: UInt64 = 0
     @ObservationIgnored private var dashboardCache: [String: CachedDashboardState] = [:]
     @ObservationIgnored private var dashboardCacheOrder: [String] = []
     @ObservationIgnored private var serverCatalogCache: [UUID: CachedServerCatalog] = [:]
+    @ObservationIgnored private var liveCatalogRevisionByServer: [UUID: Int] = [:]
+    @ObservationIgnored private var verifiedCredentialServerIDs: Set<UUID> = []
     @ObservationIgnored private var cacheHydrationTask: Task<Void, Never>?
     private static let maxCachedDashboards = 10
 
-    private let store = CredentialStore.shared
+    private let store: CredentialStore
     private let syncEngine = CloudSyncEngine.shared
     private let cacheStore: DashboardCacheStore
 
@@ -251,19 +260,27 @@ final class AppState {
         return min(1, max(0, elapsed / total))
     }
 
-    init(cacheStore: DashboardCacheStore = .shared) {
+    init(store: CredentialStore = .shared, cacheStore: DashboardCacheStore = .shared) {
+        self.store = store
         self.cacheStore = cacheStore
         reloadFromStore()
-        if let activeServerID, activeServer?.isDemo != true {
-            scheduleCacheHydration(for: activeServerID)
+        if let active = activeServer, !active.isDemo, hasToken {
+            scheduleCacheHydration(for: active.id)
         }
     }
 
     func reloadFromStore() {
         servers = store.loadServers()
         activeServerID = store.loadActiveServerID()
+        let validIDs = Set(servers.map(\.id))
+        verifiedCredentialServerIDs = verifiedCredentialServerIDs.intersection(validIDs)
         if let active = activeServer {
             hasToken = store.hasCredentials(for: active)
+            if hasToken {
+                verifiedCredentialServerIDs.insert(active.id)
+            } else {
+                verifiedCredentialServerIDs.remove(active.id)
+            }
             favorites = store.loadFavorites(for: active.id)
         } else {
             hasToken = false
@@ -403,18 +420,37 @@ final class AppState {
 
     private func applyICloudSyncResult(previousActiveID: UUID?) {
         let wasConfigured = isConfigured
+        let previousFingerprints = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0.connectionFingerprint) })
         reloadFromStore()
         let validServerIDs = Set(servers.map(\.id))
         alertsByServer = alertsByServer.filter { validServerIDs.contains($0.key) }
         cachedPrometheusUIDsByServer = cachedPrometheusUIDsByServer.filter { validServerIDs.contains($0.key) }
         lastAlertsRefreshByServer = lastAlertsRefreshByServer.filter { validServerIDs.contains($0.key) }
         pruneDashboardCache(keepingServerIDs: validServerIDs)
+
+        // Any surviving server whose endpoint, auth method, username, or TLS setting changed
+        // through iCloud gets a fresh connection revision and cache invalidation.
+        var activeConnectionChanged = false
+        for server in servers {
+            if let oldFP = previousFingerprints[server.id], oldFP != server.connectionFingerprint {
+                clearDashboardCache(for: server.id)
+                verifiedCredentialServerIDs.remove(server.id)
+                if server.id == activeServerID {
+                    activeConnectionChanged = true
+                }
+            }
+        }
+        if !wasConfigured && isConfigured, let sid = activeServerID {
+            clearDashboardCache(for: sid)
+            activeConnectionChanged = true
+        }
+
         reloadWidgets()
         scheduleRelayRefresh()
         Task { await reconcileNotifications() }
 
         let activeChanged = (previousActiveID != activeServerID)
-        if activeChanged || (!wasConfigured && isConfigured) {
+        if activeChanged || activeConnectionChanged || (!wasConfigured && isConfigured) {
             hasLiveDashboards = false
             if !isConfigured {
                 dashboards = []
@@ -422,10 +458,13 @@ final class AppState {
                 dashboardsUpdatedAt = nil
                 alertsSnapshot = AlertsSnapshot(activeAlerts: [], rules: [])
             } else {
-                if activeChanged {
+                if activeChanged || activeConnectionChanged {
                     alertsSnapshot = activeServerID.flatMap { alertsByServer[$0] } ?? AlertsSnapshot(activeAlerts: [], rules: [])
                     if let sid = activeServerID {
-                        if let cached = serverCatalogCache[sid] {
+                        if !activeConnectionChanged,
+                           let cached = serverCatalogCache[sid],
+                           cached.connectionFingerprint == connectionFingerprint(for: sid)
+                        {
                             dashboards = cached.dashboards
                             datasources = cached.datasources
                             dashboardsUpdatedAt = cached.updatedAt
@@ -433,7 +472,9 @@ final class AppState {
                             dashboards = []
                             datasources = []
                             dashboardsUpdatedAt = nil
-                            scheduleCacheHydration(for: sid)
+                            if !activeConnectionChanged {
+                                scheduleCacheHydration(for: sid)
+                            }
                         }
                     }
                 }
@@ -476,23 +517,82 @@ final class AppState {
         LocalLayoutPreferences.makeDashboardKey(serverID: serverID ?? activeServerID, dashboardUID: dashboardUID)
     }
 
-    // MARK: - Two-Tier Dashboard & Catalog Cache (L1 RAM + L2 Background Disk)
+    // MARK: - Two-Tier Dashboard & Catalog Cache (L1 RAM + L2 Background Encrypted Disk)
+
+    func connectionRevision(for serverID: UUID?) -> Int {
+        let targetID = serverID ?? activeServerID
+        let serverRev = targetID.flatMap { serverConnectionRevisions[$0] } ?? 0
+        return max(globalConnectionRevision, serverRev)
+    }
+
+    func connectionFingerprint(for serverID: UUID?) -> String? {
+        let targetID = serverID ?? activeServerID
+        guard let targetID else { return nil }
+        return servers.first(where: { $0.id == targetID })?.connectionFingerprint
+    }
+
+    private func nextCacheSequence() -> UInt64 {
+        cacheSequence &+= 1
+        return cacheSequence
+    }
+
+    private func bumpConnectionRevision(for serverID: UUID?) {
+        connectionRevisionCounter += 1
+        if let serverID {
+            serverConnectionRevisions[serverID] = connectionRevisionCounter
+        } else {
+            globalConnectionRevision = connectionRevisionCounter
+            serverConnectionRevisions.removeAll()
+        }
+    }
+
+    private func canUseCacheForServer(_ serverID: UUID?) -> Bool {
+        guard let serverID else { return true }
+        if serverID == activeServerID, let active = activeServer, !active.isDemo, !hasToken {
+            return false
+        }
+        return true
+    }
 
     func cachedDashboard(for dashboardUID: String, serverID: UUID? = nil) -> CachedDashboardState? {
-        let key = dashboardLayoutKey(for: dashboardUID, serverID: serverID)
-        return dashboardCache[key]
+        let targetServerID = serverID ?? activeServerID
+        guard canUseCacheForServer(targetServerID) else { return nil }
+        let key = dashboardLayoutKey(for: dashboardUID, serverID: targetServerID)
+        guard let hit = dashboardCache[key] else { return nil }
+        if let expected = connectionFingerprint(for: targetServerID),
+           let stored = hit.connectionFingerprint,
+           stored != expected
+        {
+            return nil
+        }
+        return hit
     }
 
     /// Reads a cached dashboard snapshot from L1 RAM first, falling back to L2 disk off `@MainActor`.
+    /// Checks the connection revision again after awaiting so a disk read that completes across an
+    /// invalidation, server edit, or sign-out can never repopulate RAM.
     func loadCachedDashboard(for dashboardUID: String, serverID: UUID? = nil) async -> CachedDashboardState? {
         let targetServerID = serverID ?? activeServerID
+        guard canUseCacheForServer(targetServerID) else { return nil }
         if let hit = cachedDashboard(for: dashboardUID, serverID: targetServerID) {
             return hit
         }
         guard targetServerID != ServerProfile.demoServerID else { return nil }
+        let revisionBefore = connectionRevision(for: targetServerID)
+        let expectedFingerprint = connectionFingerprint(for: targetServerID)
         let storeRef = cacheStore
-        let diskHit = await storeRef.loadDashboard(uid: dashboardUID, serverID: targetServerID)
+        let diskHit = await storeRef.loadDashboard(
+            uid: dashboardUID,
+            serverID: targetServerID,
+            expectedFingerprint: expectedFingerprint
+        )
         guard let diskHit else { return nil }
+        // Reject if cache was invalidated or credentials became unverified while awaiting disk I/O.
+        guard connectionRevision(for: targetServerID) == revisionBefore,
+              canUseCacheForServer(targetServerID)
+        else {
+            return nil
+        }
         // Promote disk hit into L1 without clobbering a fresher snapshot that arrived meanwhile.
         if let existing = cachedDashboard(for: dashboardUID, serverID: targetServerID),
            existing.updatedAt >= diskHit.updatedAt
@@ -503,12 +603,22 @@ final class AppState {
         return diskHit
     }
 
-    func cacheDashboard(_ snapshot: CachedDashboardState) {
-        storeInMemoryDashboardCache(snapshot)
-        guard snapshot.serverID != ServerProfile.demoServerID else { return }
+    func cacheDashboard(_ snapshot: CachedDashboardState, expectedRevision: Int? = nil) {
+        let targetServerID = snapshot.serverID ?? activeServerID
+        if let expectedRevision, connectionRevision(for: targetServerID) != expectedRevision {
+            return
+        }
+        var stamped = snapshot
+        if stamped.connectionFingerprint == nil {
+            stamped.connectionFingerprint = connectionFingerprint(for: targetServerID)
+        }
+        storeInMemoryDashboardCache(stamped)
+        guard stamped.serverID != ServerProfile.demoServerID else { return }
+        let seq = nextCacheSequence()
         let storeRef = cacheStore
+        let payload = stamped
         Task.detached(priority: .utility) {
-            await storeRef.saveDashboard(snapshot)
+            await storeRef.saveDashboard(payload, sequence: seq)
         }
     }
 
@@ -529,17 +639,21 @@ final class AppState {
         datasources: [DatasourceInfo],
         updatedAt: Date = Date()
     ) {
+        let revision = connectionRevision(for: serverID)
+        liveCatalogRevisionByServer[serverID] = revision
         let catalog = CachedServerCatalog(
             serverID: serverID,
             dashboards: dashboards,
             datasources: datasources,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            connectionFingerprint: connectionFingerprint(for: serverID)
         )
         serverCatalogCache[serverID] = catalog
         guard serverID != ServerProfile.demoServerID else { return }
+        let seq = nextCacheSequence()
         let storeRef = cacheStore
         Task.detached(priority: .utility) {
-            await storeRef.saveCatalog(catalog)
+            await storeRef.saveCatalog(catalog, sequence: seq)
         }
     }
 
@@ -547,20 +661,37 @@ final class AppState {
     /// background thread so launch and server switches render immediately with zero main-thread I/O.
     func scheduleCacheHydration(for serverID: UUID) {
         guard serverID != ServerProfile.demoServerID else { return }
+        guard canUseCacheForServer(serverID) else { return }
+        let revisionBefore = connectionRevision(for: serverID)
+        guard liveCatalogRevisionByServer[serverID] != revisionBefore else { return }
+        let expectedFingerprint = connectionFingerprint(for: serverID)
+
         cacheHydrationTask?.cancel()
         let storeRef = cacheStore
         let maxRecent = Self.maxCachedDashboards
         cacheHydrationTask = Task { [weak self] in
-            async let diskCatalog = storeRef.loadCatalog(for: serverID)
-            async let diskDashboards = storeRef.loadRecentDashboards(for: serverID, limit: maxRecent)
+            async let diskCatalog = storeRef.loadCatalog(for: serverID, expectedFingerprint: expectedFingerprint)
+            async let diskDashboards = storeRef.loadRecentDashboards(
+                for: serverID,
+                limit: maxRecent,
+                expectedFingerprint: expectedFingerprint
+            )
             let (catalog, recent) = await (diskCatalog, diskDashboards)
             guard !Task.isCancelled, let self else { return }
+            // Drop results if the server was invalidated, removed, or lost credentials in flight.
+            guard self.connectionRevision(for: serverID) == revisionBefore,
+                  self.canUseCacheForServer(serverID)
+            else { return }
 
-            if let catalog {
+            if let catalog, self.liveCatalogRevisionByServer[serverID] != revisionBefore {
                 if self.serverCatalogCache[serverID] == nil {
                     self.serverCatalogCache[serverID] = catalog
                 }
-                if self.activeServerID == serverID, self.dashboards.isEmpty {
+                if self.activeServerID == serverID,
+                   self.hasToken,
+                   !self.hasLiveDashboards,
+                   self.dashboards.isEmpty
+                {
                     self.dashboards = catalog.dashboards
                     self.datasources = catalog.datasources
                     self.dashboardsUpdatedAt = catalog.updatedAt
@@ -582,6 +713,7 @@ final class AppState {
     }
 
     func clearDashboardCache(for serverID: UUID? = nil) {
+        bumpConnectionRevision(for: serverID)
         if let serverID {
             let removedKeys = Set(dashboardCache.compactMap { $0.value.serverID == serverID ? $0.key : nil })
             for key in removedKeys {
@@ -589,18 +721,29 @@ final class AppState {
             }
             dashboardCacheOrder.removeAll { removedKeys.contains($0) }
             serverCatalogCache.removeValue(forKey: serverID)
+            liveCatalogRevisionByServer.removeValue(forKey: serverID)
         } else {
             dashboardCache.removeAll()
             dashboardCacheOrder.removeAll()
             serverCatalogCache.removeAll()
+            liveCatalogRevisionByServer.removeAll()
         }
+        let seq = nextCacheSequence()
         let storeRef = cacheStore
         Task.detached(priority: .utility) {
-            await storeRef.clear(for: serverID)
+            await storeRef.clear(for: serverID, sequence: seq)
         }
     }
 
     private func pruneDashboardCache(keepingServerIDs validServerIDs: Set<UUID>) {
+        let removedServerIDs = Set(
+            dashboardCache.values.compactMap(\.serverID)
+                + Array(serverCatalogCache.keys)
+                + Array(liveCatalogRevisionByServer.keys)
+        ).subtracting(validServerIDs)
+        for removedID in removedServerIDs {
+            bumpConnectionRevision(for: removedID)
+        }
         let removedKeys = Set(dashboardCache.compactMap { key, snapshot in
             if let sid = snapshot.serverID, !validServerIDs.contains(sid) { return key }
             return nil
@@ -610,9 +753,11 @@ final class AppState {
         }
         dashboardCacheOrder.removeAll { removedKeys.contains($0) }
         serverCatalogCache = serverCatalogCache.filter { validServerIDs.contains($0.key) }
+        liveCatalogRevisionByServer = liveCatalogRevisionByServer.filter { validServerIDs.contains($0.key) }
+        let seq = nextCacheSequence()
         let storeRef = cacheStore
         Task.detached(priority: .utility) {
-            await storeRef.prune(keepingServerIDs: validServerIDs)
+            await storeRef.prune(keepingServerIDs: validServerIDs, sequence: seq)
         }
     }
 
@@ -1014,6 +1159,7 @@ final class AppState {
         // A sign-in that was given up on (a deadline, a closed form) saves nothing.
         try Task.checkCancellation()
         store.upsertServer(savedProfile, token: cleanSecret, customHeaders: cleanedHeaders, makeActive: makeActive)
+        verifiedCredentialServerIDs.insert(savedProfile.id)
         clearDashboardCache(for: savedProfile.id)
         // Connecting a real server cleanly exits temporary Demo Mode so Demo never lingers in the server list
         if hasDemoServer {
@@ -1152,6 +1298,11 @@ final class AppState {
         if !headers.isEmpty, typedHeaders != startedFrom.headers, now.headers == startedFrom.headers {
             store.saveCustomHeaders(headers, for: id)
         }
+        // New credentials or proxy headers invalidate any cached snapshots under this server ID.
+        clearDashboardCache(for: id)
+        if store.hasCredentials(for: current) {
+            verifiedCredentialServerIDs.insert(id)
+        }
 
         cachedPrometheusUIDsByServer[id] = sources.filter { $0.type == "prometheus" }.map(\.uid)
         if activeServerID == id {
@@ -1226,10 +1377,16 @@ final class AppState {
         }
 
         activeServerID = serverID
-        hasToken = (target.isDemo || target.authMethod == .anonymous) ? true : hasToken
+        let credentialsAlreadyVerified = target.isDemo
+            || target.authMethod == .anonymous
+            || verifiedCredentialServerIDs.contains(serverID)
+        hasToken = credentialsAlreadyVerified
         favorites = store.loadFavorites(for: serverID)
         hasLiveDashboards = false
-        if let cachedCatalog = serverCatalogCache[serverID] {
+        if credentialsAlreadyVerified,
+           let cachedCatalog = serverCatalogCache[serverID],
+           cachedCatalog.connectionFingerprint == target.connectionFingerprint
+        {
             dashboards = cachedCatalog.dashboards
             datasources = cachedCatalog.datasources
             dashboardsUpdatedAt = cachedCatalog.updatedAt
@@ -1237,7 +1394,7 @@ final class AppState {
             dashboards = []
             datasources = []
             dashboardsUpdatedAt = nil
-            if !target.isDemo {
+            if credentialsAlreadyVerified, !target.isDemo {
                 scheduleCacheHydration(for: serverID)
             }
         }
@@ -1265,7 +1422,27 @@ final class AppState {
         }.value
 
         guard activeServerID == serverID else { return }
+        if verifiedCredentials {
+            verifiedCredentialServerIDs.insert(serverID)
+        } else {
+            verifiedCredentialServerIDs.remove(serverID)
+        }
         hasToken = verifiedCredentials
+        if verifiedCredentials && !hasLiveDashboards && dashboards.isEmpty {
+            if let cachedCatalog = serverCatalogCache[serverID],
+               cachedCatalog.connectionFingerprint == target.connectionFingerprint
+            {
+                dashboards = cachedCatalog.dashboards
+                datasources = cachedCatalog.datasources
+                dashboardsUpdatedAt = cachedCatalog.updatedAt
+            } else if !target.isDemo {
+                scheduleCacheHydration(for: serverID)
+            }
+        } else if !verifiedCredentials {
+            dashboards = []
+            datasources = []
+            dashboardsUpdatedAt = nil
+        }
         if removingDemo {
             notificationPrefs = store.loadNotificationPreferences()
             await reconcileNotifications()
@@ -1281,6 +1458,8 @@ final class AppState {
     }
 
     func updateServerMetadata(_ profile: ServerProfile, customHeaders: [CustomHTTPHeader]? = nil) {
+        let previous = servers.first(where: { $0.id == profile.id })
+        let connectionChanged = previous?.connectionFingerprint != profile.connectionFingerprint || customHeaders != nil
         store.upsertServer(profile, token: nil, customHeaders: customHeaders, makeActive: false)
         syncEngine.recordServerUpsert(profile)
         if isICloudSyncEnabled { lastICloudSyncDate = Date() }
@@ -1288,6 +1467,23 @@ final class AppState {
         pinnedPanels = store.loadPinnedPanels()
         pinnedDashboards = store.loadPinnedDashboards()
         notificationPrefs = store.loadNotificationPreferences()
+        if connectionChanged {
+            clearDashboardCache(for: profile.id)
+            if profile.id == activeServerID {
+                hasLiveDashboards = false
+                dashboards = []
+                datasources = []
+                dashboardsUpdatedAt = nil
+                hasToken = store.hasCredentials(for: profile)
+                if hasToken {
+                    verifiedCredentialServerIDs.insert(profile.id)
+                } else {
+                    verifiedCredentialServerIDs.remove(profile.id)
+                }
+                refreshNonce += 1
+                Task { await refreshAll() }
+            }
+        }
         validateSelectedTab()
         reloadWidgets()
         Task { await reconcileNotifications() }
@@ -1301,6 +1497,7 @@ final class AppState {
         alertsByServer.removeValue(forKey: id)
         cachedPrometheusUIDsByServer.removeValue(forKey: id)
         lastAlertsRefreshByServer.removeValue(forKey: id)
+        verifiedCredentialServerIDs.remove(id)
         clearDashboardCache(for: id)
         if wasActive {
             activeRefreshTask?.cancel()
@@ -1333,9 +1530,17 @@ final class AppState {
             hasLiveDashboards = false
             if let next = activeServer {
                 hasToken = store.hasCredentials(for: next)
+                if hasToken {
+                    verifiedCredentialServerIDs.insert(next.id)
+                } else {
+                    verifiedCredentialServerIDs.remove(next.id)
+                }
                 favorites = store.loadFavorites(for: next.id)
                 alertsSnapshot = alertsByServer[next.id] ?? AlertsSnapshot(activeAlerts: [], rules: [])
-                if let cached = serverCatalogCache[next.id] {
+                if hasToken,
+                   let cached = serverCatalogCache[next.id],
+                   cached.connectionFingerprint == next.connectionFingerprint
+                {
                     dashboards = cached.dashboards
                     datasources = cached.datasources
                     dashboardsUpdatedAt = cached.updatedAt
@@ -1343,7 +1548,9 @@ final class AppState {
                     dashboards = []
                     datasources = []
                     dashboardsUpdatedAt = nil
-                    scheduleCacheHydration(for: next.id)
+                    if hasToken {
+                        scheduleCacheHydration(for: next.id)
+                    }
                 }
             } else {
                 hasToken = false
@@ -1369,6 +1576,7 @@ final class AppState {
         activeRefreshTask?.cancel()
         activeRefreshGeneration += 1
         let generation = activeRefreshGeneration
+        let expectedRevision = connectionRevision(for: targetServerID)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -1380,7 +1588,10 @@ final class AppState {
             }
             do {
                 let client = try await self.makeClientAsync(for: targetServerID)
-                guard !Task.isCancelled, self.activeServerID == targetServerID else { return }
+                guard !Task.isCancelled,
+                      self.activeServerID == targetServerID,
+                      self.connectionRevision(for: targetServerID) == expectedRevision
+                else { return }
 
                 // Fetch, sort, and derive datasource indices entirely off `@MainActor`.
                 let fetched = try await Task.detached(priority: .userInitiated) { () async throws -> (
@@ -1400,10 +1611,11 @@ final class AppState {
                     return (sorted, sources, promUIDs, lokiUID)
                 }.value
 
-                // Guard against server switch or newer refresh completing while this request was in flight
+                // Guard against server switch, connection change, or newer refresh while in flight
                 guard !Task.isCancelled,
                       self.activeServerID == targetServerID,
-                      self.activeRefreshGeneration == generation
+                      self.activeRefreshGeneration == generation,
+                      self.connectionRevision(for: targetServerID) == expectedRevision
                 else { return }
 
                 let now = Date()
@@ -2000,6 +2212,7 @@ final class AppState {
         servers = []
         activeServerID = nil
         hasToken = false
+        verifiedCredentialServerIDs.removeAll()
         dashboards = []
         datasources = []
         hasLiveDashboards = false

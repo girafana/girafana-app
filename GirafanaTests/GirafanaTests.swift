@@ -1998,6 +1998,227 @@ final class GirafanaTests: XCTestCase {
         XCTAssertEqual(hydrated?.panelData, [7: .empty])
         XCTAssertNotNil(state.cachedDashboard(for: "disk-only", serverID: serverID))
     }
+
+    @MainActor
+    func testServerConnectionChangeInvalidatesRevisionAndCache() async {
+        let suiteName = "app.girafana.tests.connrev.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-connrev-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 20)
+        let serverID = UUID()
+        let initialProfile = ServerProfile(id: serverID, name: "Prod", baseURL: "https://old.example.com")
+        credStore.upsertServer(initialProfile, token: "glsa_old", makeActive: true)
+
+        let state = AppState(store: credStore, cacheStore: diskStore)
+        let revBefore = state.connectionRevision(for: serverID)
+        let oldSnapshot = CachedDashboardState(
+            serverID: serverID,
+            dashboardUID: "overview",
+            document: DashboardDocument(uid: "overview", title: "Old Overview", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .stat([StatItem(id: "a", label: "RPS", formattedValue: "10", rawValue: 10, color: .green)])],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 25,
+            updatedAt: Date()
+        )
+        state.cacheDashboard(oldSnapshot, expectedRevision: revBefore)
+        XCTAssertNotNil(state.cachedDashboard(for: "overview", serverID: serverID))
+
+        // Change endpoint under the SAME server UUID.
+        var updatedProfile = initialProfile
+        updatedProfile.baseURL = "https://new.example.com"
+        state.updateServerMetadata(updatedProfile)
+
+        let revAfter = state.connectionRevision(for: serverID)
+        XCTAssertGreaterThan(revAfter, revBefore)
+        XCTAssertNil(state.cachedDashboard(for: "overview", serverID: serverID))
+
+        // A late in-flight save from the old connection revision must be rejected.
+        state.cacheDashboard(oldSnapshot, expectedRevision: revBefore)
+        XCTAssertNil(state.cachedDashboard(for: "overview", serverID: serverID))
+
+        // Disk cache also rejects snapshots written under the old connection fingerprint.
+        var oldStamped = oldSnapshot
+        oldStamped.connectionFingerprint = initialProfile.connectionFingerprint
+        await diskStore.saveDashboard(oldStamped)
+        let loadedAfterEdit = await state.loadCachedDashboard(for: "overview", serverID: serverID)
+        XCTAssertNil(loadedAfterEdit)
+    }
+
+    func testDashboardCacheStoreRejectsStaleWritesAfterClearAndNewerSaves() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-seq-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 20)
+        let serverA = UUID()
+        let serverB = UUID()
+
+        func makeSnapshot(uid: String, title: String, serverID: UUID) -> CachedDashboardState {
+            CachedDashboardState(
+                serverID: serverID,
+                dashboardUID: uid,
+                document: DashboardDocument(uid: uid, title: title, tags: nil, panels: nil, templating: nil),
+                panelData: [1: .empty],
+                variableValues: [:],
+                dynamicVariableOptions: [:],
+                timeRange: .h6,
+                loadDurationMs: 10,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        }
+
+        // Write seq 2, then clear serverA at seq 3: a delayed seq 1 write must not recreate the file.
+        let saved2 = await store.saveDashboard(makeSnapshot(uid: "d1", title: "V2", serverID: serverA), sequence: 2)
+        XCTAssertTrue(saved2)
+        await store.clear(for: serverA, sequence: 3)
+        let delayed1 = await store.saveDashboard(makeSnapshot(uid: "d1", title: "Stale V1", serverID: serverA), sequence: 1)
+        XCTAssertFalse(delayed1)
+        let afterClear = await store.loadDashboard(uid: "d1", serverID: serverA)
+        XCTAssertNil(afterClear)
+
+        // Newer write seq 5 must not be overwritten by delayed write seq 4.
+        let saved5 = await store.saveDashboard(makeSnapshot(uid: "d1", title: "V5", serverID: serverA), sequence: 5)
+        XCTAssertTrue(saved5)
+        let delayed4 = await store.saveDashboard(makeSnapshot(uid: "d1", title: "Stale V4", serverID: serverA), sequence: 4)
+        XCTAssertFalse(delayed4)
+        let loaded = await store.loadDashboard(uid: "d1", serverID: serverA)
+        XCTAssertEqual(loaded?.document.title, "V5")
+
+        // Prune at seq 7 keeping only serverB rejects delayed seq 6 write for removed serverA.
+        await store.prune(keepingServerIDs: [serverB], sequence: 7)
+        let delayedPruned = await store.saveDashboard(makeSnapshot(uid: "d2", title: "Removed", serverID: serverA), sequence: 6)
+        XCTAssertFalse(delayedPruned)
+        let afterPrune = await store.loadDashboard(uid: "d2", serverID: serverA)
+        XCTAssertNil(afterPrune)
+
+        // Global clear at seq 9 rejects delayed seq 8 write for any server.
+        await store.clear(for: nil, sequence: 9)
+        let delayedGlobal = await store.saveDashboard(makeSnapshot(uid: "d3", title: "AfterSignOut", serverID: serverB), sequence: 8)
+        XCTAssertFalse(delayedGlobal)
+        let afterGlobalClear = await store.loadDashboard(uid: "d3", serverID: serverB)
+        XCTAssertNil(afterGlobalClear)
+    }
+
+    func testDashboardCacheStoreEncryptsAtRestAndStripsLogsAndTextboxes() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-sec-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let serverID = UUID()
+        let doc = DashboardDocument(
+            uid: "ops",
+            title: "Sensitive Ops Dashboard",
+            tags: nil,
+            panels: nil,
+            templating: TemplatingSection(list: [
+                TemplateVariable(name: "query", label: "Search", type: "textbox", query: nil, includeAll: nil, allValue: nil, current: nil),
+                TemplateVariable(name: "env", label: "Env", type: "custom", query: .string("prod,staging"), includeAll: true, allValue: ".+", current: nil),
+            ])
+        )
+        let snapshot = CachedDashboardState(
+            serverID: serverID,
+            dashboardUID: "ops",
+            document: doc,
+            panelData: [
+                1: .stat([StatItem(id: "ok", label: "Up", formattedValue: "1", rawValue: 1, color: .green)]),
+                2: .logs([LogEntry(id: "l1", timestamp: Date(timeIntervalSince1970: 1_700_000_000), line: "Authorization: Bearer glsa_secret_log_token", labels: ["level": "info"])]),
+            ],
+            variableValues: ["query": "secret-search-filter", "env": "prod"],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 20,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            documentFetchedAt: Date(timeIntervalSince1970: 1_699_999_000)
+        )
+
+        let saved = await store.saveDashboard(snapshot, sequence: 1)
+        XCTAssertTrue(saved)
+
+        // Raw bytes on disk must be encrypted (no plaintext title, token, or textbox filter).
+        let files = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.count, 1)
+        let rawBytes = try Data(contentsOf: files[0])
+        let rawText = String(decoding: rawBytes, as: UTF8.self)
+        XCTAssertFalse(rawText.contains("Sensitive Ops Dashboard"))
+        XCTAssertFalse(rawText.contains("glsa_secret_log_token"))
+        XCTAssertFalse(rawText.contains("secret-search-filter"))
+
+        // Decoded snapshot retains non-log panels, custom variables, and documentFetchedAt, while
+        // stripping raw log panel payloads and textbox inputs.
+        let loaded = await store.loadDashboard(uid: "ops", serverID: serverID)
+        let decoded = try XCTUnwrap(loaded)
+        XCTAssertNotNil(decoded.panelData[1])
+        XCTAssertNil(decoded.panelData[2])
+        XCTAssertEqual(decoded.variableValues["env"], "prod")
+        XCTAssertEqual(decoded.variableValues["query"], "")
+        XCTAssertEqual(decoded.documentFetchedAt, Date(timeIntervalSince1970: 1_699_999_000))
+    }
+
+    @MainActor
+    func testSwitchingToServerWithMissingCredentialsDoesNotExposeCache() async {
+        let suiteName = "app.girafana.tests.credgate.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-credgate-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let serverA = ServerProfile(name: "Authed", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        let serverB = ServerProfile(name: "NoToken", baseURL: "https://b.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(serverA, token: "glsa_valid", makeActive: true)
+        credStore.upsertServer(serverB, token: nil, makeActive: false)
+
+        await diskStore.saveCatalog(CachedServerCatalog(
+            serverID: serverB.id,
+            dashboards: [DashboardSummary(uid: "secret", title: "Private Dashboard")],
+            datasources: [],
+            updatedAt: Date(),
+            connectionFingerprint: serverB.connectionFingerprint
+        ))
+
+        let state = AppState(store: credStore, cacheStore: diskStore)
+        XCTAssertTrue(state.hasToken)
+
+        await state.switchServer(to: serverB.id)
+        XCTAssertFalse(state.hasToken)
+        XCTAssertTrue(state.dashboards.isEmpty)
+        XCTAssertNil(state.cachedDashboard(for: "secret", serverID: serverB.id))
+    }
+
+    @MainActor
+    func testPanelCardEqualityDetectsDashboardRenameForPinning() {
+        let metrics = DisplayMetrics(isWide: true, prefs: DisplayPreferences())
+        let serverID = UUID()
+        let oldPin = PinnedPanelConfig(
+            serverID: serverID,
+            serverName: "Prod",
+            dashboardUID: "dash-1",
+            dashboardTitle: "Old Title",
+            panelID: 4,
+            panelTitle: "CPU",
+            timeRange: .h6
+        )
+        let renamedPin = PinnedPanelConfig(
+            serverID: serverID,
+            serverName: "Prod",
+            dashboardUID: "dash-1",
+            dashboardTitle: "Renamed Title",
+            panelID: 4,
+            panelTitle: "CPU",
+            timeRange: .h6
+        )
+        let cardA = StatPanelCard(pinConfig: oldPin, title: "CPU", data: .empty, metrics: metrics, isPinned: false, onTogglePin: {})
+        let cardB = StatPanelCard(pinConfig: renamedPin, title: "CPU", data: .empty, metrics: metrics, isPinned: false, onTogglePin: {})
+        XCTAssertNotEqual(cardA, cardB)
+    }
 }
 
 #if os(iOS)

@@ -14,6 +14,7 @@ struct DashboardDetailView: View {
     @State private var document: DashboardDocument?
     @State private var loadedDashboardUID: String?
     @State private var loadedServerID: UUID?
+    @State private var loadedConnectionRevision: Int?
     @State private var panelData: [Int: PanelRenderData] = [:]
     @State private var timeRange: TimeRangePreset = .h6
     @State private var variableValues: [String: String] = [:]
@@ -23,6 +24,8 @@ struct DashboardDetailView: View {
     @State private var backgroundRefreshFailed = false
     @State private var loadDurationMs: Int?
     @State private var lastUpdatedAt: Date?
+    @State private var documentFetchedAt: Date?
+    @State private var committedSnapshot: CachedDashboardState?
     @State private var errorMessage: String?
     @State private var selectedLog: LogEntry?
     @State private var selectedTableRow: InspectedTableRow?
@@ -42,7 +45,8 @@ struct DashboardDetailView: View {
         serverID: UUID? = nil,
         isActive: Bool = true,
         showsNavigationChrome: Bool = true,
-        initialSnapshot: CachedDashboardState? = nil
+        initialSnapshot: CachedDashboardState? = nil,
+        initialConnectionRevision: Int? = nil
     ) {
         self.summary = summary
         self.serverID = serverID
@@ -51,12 +55,15 @@ struct DashboardDetailView: View {
         _document = State(initialValue: initialSnapshot?.document)
         _loadedDashboardUID = State(initialValue: initialSnapshot?.dashboardUID)
         _loadedServerID = State(initialValue: initialSnapshot?.serverID)
+        _loadedConnectionRevision = State(initialValue: initialSnapshot != nil ? (initialConnectionRevision ?? 0) : nil)
         _panelData = State(initialValue: initialSnapshot?.panelData ?? [:])
         _timeRange = State(initialValue: initialSnapshot?.timeRange ?? .h6)
         _variableValues = State(initialValue: initialSnapshot?.variableValues ?? [:])
         _dynamicVariableOptions = State(initialValue: initialSnapshot?.dynamicVariableOptions ?? [:])
         _loadDurationMs = State(initialValue: initialSnapshot?.loadDurationMs)
         _lastUpdatedAt = State(initialValue: initialSnapshot?.updatedAt)
+        _documentFetchedAt = State(initialValue: initialSnapshot?.documentFetchedAt)
+        _committedSnapshot = State(initialValue: initialSnapshot)
     }
 
     private var isWideLayout: Bool {
@@ -86,19 +93,21 @@ struct DashboardDetailView: View {
         return appState.activeServer
     }
 
+    private var currentConnectionRevision: Int {
+        appState.connectionRevision(for: effectiveServerID)
+    }
+
     private var loadTaskID: String {
-        "\(effectiveServerID?.uuidString ?? "none"):\(summary.uid):\(isActive)"
+        "\(effectiveServerID?.uuidString ?? "none"):\(currentConnectionRevision):\(summary.uid):\(isActive)"
     }
 
-    private var panelScopePrefix: String {
-        "\(effectiveServerID?.uuidString ?? "none"):\(summary.uid)"
-    }
-
-    /// True when `@State` holds data for the currently requested `(serverID, summary.uid)`.
-    /// On the single frame right after switching dashboards on Mac (before `.task(id:)` runs),
-    /// reading from the L1 cache fallback avoids flashing the previous dashboard's panels.
+    /// True when `@State` holds data for the currently requested `(serverID, connectionRevision, summary.uid)`.
+    /// On the single frame right after switching dashboards or editing a server connection (before
+    /// `.task(id:)` runs), reading from the L1 cache fallback avoids flashing stale panels.
     private var isStateAligned: Bool {
-        loadedDashboardUID == summary.uid && loadedServerID == effectiveServerID
+        loadedDashboardUID == summary.uid
+            && loadedServerID == effectiveServerID
+            && loadedConnectionRevision == currentConnectionRevision
     }
 
     private var fallbackSnapshot: CachedDashboardState? {
@@ -408,8 +417,9 @@ struct DashboardDetailView: View {
                                         )
                                         LazyVGrid(columns: cols, spacing: metrics.gridSpacing) {
                                             ForEach(stats) { panel in
+                                                let pinCfg = makePinConfig(for: panel)
                                                 StatPanelCard(
-                                                    scopeID: "\(panelScopePrefix):\(panel.id)",
+                                                    pinConfig: pinCfg,
                                                     title: panel.displayTitle,
                                                     data: currentPanelData[panel.id],
                                                     metrics: metrics,
@@ -418,7 +428,7 @@ struct DashboardDetailView: View {
                                                         panelID: panel.id,
                                                         serverID: effectiveServerID
                                                     ),
-                                                    onTogglePin: { pin(panel) }
+                                                    onTogglePin: { appState.togglePin(pinCfg) }
                                                 )
                                                 .equatable()
                                                 .girafanaTVPanelFocus()
@@ -489,10 +499,9 @@ struct DashboardDetailView: View {
         }
         .onChange(of: appState.refreshNonce) { _, _ in
             // An automatic refresh (the wallboard's timer, rotating through one dashboard) skips
-            // while a load is still running: that load brings fresh data anyway, and restarting it
-            // every 15 s against a 30 s timeout would never let it finish. A change the person
-            // makes (time range, a variable, the refresh button) still starts over at once.
-            guard isActive, !isLoading else { return }
+            // while a load is still running or when a connection change is already triggering a
+            // full document reload via `.task(id: loadTaskID)`.
+            guard isActive, !isLoading, isStateAligned else { return }
             triggerQueryAll()
         }
         .onDisappear {
@@ -645,12 +654,12 @@ struct DashboardDetailView: View {
         let isFullWidth = dashboardLayout.fullWidthPanelIDs.contains(panel.id)
         let canToggleSpan = canPairCharts && (isVisualCard(panel) || isMultiSeriesStat(panel, data: currentPanelData))
         let savedHeight = dashboardLayout.panelHeights[panel.id].map { CGFloat($0) }
-        let scopeID = "\(panelScopePrefix):\(panel.id)"
+        let pinCfg = makePinConfig(for: panel)
 
         switch panel.type {
         case "timeseries", "barchart":
             TimeSeriesPanelCard(
-                scopeID: scopeID,
+                pinConfig: pinCfg,
                 title: panel.displayTitle,
                 data: currentPanelData[panel.id],
                 metrics: metrics,
@@ -664,7 +673,7 @@ struct DashboardDetailView: View {
                         serverID: effectiveServerID
                     )
                 },
-                onTogglePin: { pin(panel) }
+                onTogglePin: { appState.togglePin(pinCfg) }
             )
             .equatable()
             .contextMenu {
@@ -672,12 +681,12 @@ struct DashboardDetailView: View {
             }
         case "gauge":
             GaugePanelCard(
-                scopeID: scopeID,
+                pinConfig: pinCfg,
                 title: panel.displayTitle,
                 data: currentPanelData[panel.id],
                 metrics: metrics,
                 isPinned: appState.isPinned(dashboardUID: summary.uid, panelID: panel.id, serverID: effectiveServerID),
-                onTogglePin: { pin(panel) }
+                onTogglePin: { appState.togglePin(pinCfg) }
             )
             .equatable()
             .contextMenu {
@@ -687,12 +696,12 @@ struct DashboardDetailView: View {
             }
         case "bargauge":
             BarGaugePanelCard(
-                scopeID: scopeID,
+                pinConfig: pinCfg,
                 title: panel.displayTitle,
                 data: currentPanelData[panel.id],
                 metrics: metrics,
                 isPinned: appState.isPinned(dashboardUID: summary.uid, panelID: panel.id, serverID: effectiveServerID),
-                onTogglePin: { pin(panel) }
+                onTogglePin: { appState.togglePin(pinCfg) }
             )
             .equatable()
             .contextMenu {
@@ -702,12 +711,12 @@ struct DashboardDetailView: View {
             }
         case "piechart":
             PieChartPanelCard(
-                scopeID: scopeID,
+                pinConfig: pinCfg,
                 title: panel.displayTitle,
                 data: currentPanelData[panel.id],
                 metrics: metrics,
                 isPinned: appState.isPinned(dashboardUID: summary.uid, panelID: panel.id, serverID: effectiveServerID),
-                onTogglePin: { pin(panel) }
+                onTogglePin: { appState.togglePin(pinCfg) }
             )
             .equatable()
             .contextMenu {
@@ -740,12 +749,12 @@ struct DashboardDetailView: View {
             )
         default:
             StatPanelCard(
-                scopeID: scopeID,
+                pinConfig: pinCfg,
                 title: panel.displayTitle,
                 data: currentPanelData[panel.id],
                 metrics: metrics,
                 isPinned: appState.isPinned(dashboardUID: summary.uid, panelID: panel.id, serverID: effectiveServerID),
-                onTogglePin: { pin(panel) }
+                onTogglePin: { appState.togglePin(pinCfg) }
             )
             .equatable()
             .contextMenu {
@@ -797,22 +806,24 @@ struct DashboardDetailView: View {
         }
     }
 
-    private func pin(_ panel: GrafanaPanel) {
-        let cfg = PinnedPanelConfig(
+    private func makePinConfig(for panel: GrafanaPanel) -> PinnedPanelConfig {
+        let liveTitle = appState.dashboards.first(where: { $0.uid == summary.uid })?.title
+            ?? activeDocument?.title
+            ?? summary.title
+        return PinnedPanelConfig(
             serverID: effectiveServerID,
             serverName: targetServer?.displayName,
             dashboardUID: summary.uid,
-            dashboardTitle: summary.title,
+            dashboardTitle: liveTitle.isEmpty ? summary.title : liveTitle,
             panelID: panel.id,
             panelTitle: panel.displayTitle,
-            timeRange: timeRange
+            timeRange: activeTimeRange
         )
-        appState.togglePin(cfg)
     }
 
     private func triggerQueryAll() {
-        // Without a document (its load failed, say while Grafana was down) there are no panels to
-        // query, so a refresh loads the dashboard itself again.
+        // Without an aligned document (load failed, or server connection changed) there are no
+        // trusted panels to query, so reload the dashboard definition under the active connection.
         guard document != nil, isStateAligned else {
             Task { await runLoad(forceRefetch: true) }
             return
@@ -824,8 +835,16 @@ struct DashboardDetailView: View {
         activeQueryTask?.cancel()
         loadGeneration += 1
         let gen = loadGeneration
+        let expectedRevision = currentConnectionRevision
         activeQueryTask = Task {
-            await queryAll(generation: gen, existingClient: nil)
+            await queryAll(
+                generation: gen,
+                existingClient: nil,
+                pendingDocument: nil,
+                pendingVariables: nil,
+                pendingDocumentFetchedAt: nil,
+                expectedRevision: expectedRevision
+            )
         }
     }
 
@@ -842,15 +861,23 @@ struct DashboardDetailView: View {
         }
     }
 
-    private func applyCachedSnapshot(_ cached: CachedDashboardState, serverID: UUID?, savedTimeRange: TimeRangePreset) {
+    private func applyCachedSnapshot(
+        _ cached: CachedDashboardState,
+        serverID: UUID?,
+        connectionRevision: Int,
+        savedTimeRange: TimeRangePreset
+    ) {
         document = cached.document
         loadedDashboardUID = summary.uid
         loadedServerID = serverID
+        loadedConnectionRevision = connectionRevision
         panelData = cached.panelData
         variableValues = cached.variableValues
         dynamicVariableOptions = cached.dynamicVariableOptions
         loadDurationMs = cached.loadDurationMs
         lastUpdatedAt = cached.updatedAt
+        documentFetchedAt = cached.documentFetchedAt
+        committedSnapshot = cached
         timeRange = savedTimeRange
         errorMessage = nil
         backgroundRefreshFailed = false
@@ -865,9 +892,12 @@ struct DashboardDetailView: View {
         loadGeneration += 1
         let gen = loadGeneration
         let currentServerID = effectiveServerID
+        let expectedRevision = currentConnectionRevision
         let targetUID = summary.uid
         let savedTimeRange = appState.dashboardLayout(for: targetUID, serverID: currentServerID).timeRange ?? .h6
-        let switchingDashboard = loadedDashboardUID != targetUID || loadedServerID != currentServerID
+        let switchingDashboard = loadedDashboardUID != targetUID
+            || loadedServerID != currentServerID
+            || loadedConnectionRevision != expectedRevision
         var needsDocumentFetch = forceRefetch
         var preserveUserVariables = false
 
@@ -875,28 +905,39 @@ struct DashboardDetailView: View {
             selectedLog = nil
             selectedTableRow = nil
             backgroundRefreshFailed = false
-            // L1 synchronous RAM hit (0 ms); otherwise try L2 background disk cache before network.
+            // L1 synchronous RAM hit (0 ms); otherwise try L2 encrypted disk cache before network.
             let cached: CachedDashboardState?
             if let ramHit = appState.cachedDashboard(for: targetUID, serverID: currentServerID) {
                 cached = ramHit
             } else {
                 cached = await appState.loadCachedDashboard(for: targetUID, serverID: currentServerID)
-                guard !Task.isCancelled, loadGeneration == gen else { return }
+                guard !Task.isCancelled,
+                      loadGeneration == gen,
+                      currentConnectionRevision == expectedRevision
+                else { return }
             }
 
             if let cached {
-                applyCachedSnapshot(cached, serverID: currentServerID, savedTimeRange: savedTimeRange)
-                let age = Date().timeIntervalSince(cached.updatedAt)
+                applyCachedSnapshot(
+                    cached,
+                    serverID: currentServerID,
+                    connectionRevision: expectedRevision,
+                    savedTimeRange: savedTimeRange
+                )
+                let now = Date()
+                let panelAge = now.timeIntervalSince(cached.updatedAt)
+                let docAge = now.timeIntervalSince(cached.documentFetchedAt)
                 if !forceRefetch,
                    !appState.isRotating,
                    cached.timeRange == savedTimeRange,
-                   age < Self.cacheFreshnessInterval
+                   panelAge < Self.cacheFreshnessInterval,
+                   docAge < Self.documentRefreshInterval
                 {
                     isLoading = false
                     isRefreshingInBackground = false
                     return
                 }
-                if forceRefetch || age >= Self.documentRefreshInterval {
+                if forceRefetch || docAge >= Self.documentRefreshInterval {
                     needsDocumentFetch = true
                     preserveUserVariables = true
                 }
@@ -904,26 +945,34 @@ struct DashboardDetailView: View {
                 document = nil
                 loadedDashboardUID = targetUID
                 loadedServerID = currentServerID
+                loadedConnectionRevision = expectedRevision
                 panelData = [:]
                 variableValues = [:]
                 dynamicVariableOptions = [:]
                 loadDurationMs = nil
                 lastUpdatedAt = nil
+                documentFetchedAt = nil
+                committedSnapshot = nil
                 timeRange = savedTimeRange
                 needsDocumentFetch = true
             }
         } else if !forceRefetch, document != nil {
+            let now = Date()
             let rangeChanged = timeRange != savedTimeRange
+            let docAge = (documentFetchedAt ?? lastUpdatedAt).map { now.timeIntervalSince($0) } ?? .infinity
             if rangeChanged {
                 timeRange = savedTimeRange
+                if docAge >= Self.documentRefreshInterval {
+                    needsDocumentFetch = true
+                    preserveUserVariables = true
+                }
             } else if !appState.isRotating,
                       let updatedAt = lastUpdatedAt,
-                      Date().timeIntervalSince(updatedAt) < Self.cacheFreshnessInterval
+                      now.timeIntervalSince(updatedAt) < Self.cacheFreshnessInterval,
+                      docAge < Self.documentRefreshInterval
             {
                 return
-            } else if let updatedAt = lastUpdatedAt,
-                      Date().timeIntervalSince(updatedAt) >= Self.documentRefreshInterval
-            {
+            } else if docAge >= Self.documentRefreshInterval {
                 needsDocumentFetch = true
                 preserveUserVariables = true
             }
@@ -947,7 +996,14 @@ struct DashboardDetailView: View {
         }
         do {
             let client = try await appState.makeClientAsync(for: currentServerID)
-            guard !Task.isCancelled, loadGeneration == gen else { return }
+            guard !Task.isCancelled,
+                  loadGeneration == gen,
+                  currentConnectionRevision == expectedRevision
+            else { return }
+
+            var pendingDoc: DashboardDocument?
+            var pendingVars: [String: String]?
+            var pendingDocFetchedAt: Date?
 
             if document == nil || needsDocumentFetch {
                 let existingVars = preserveUserVariables ? variableValues : [:]
@@ -955,7 +1011,8 @@ struct DashboardDetailView: View {
                 let fetched = try await Task.detached(priority: .userInitiated) { () async throws -> (
                     document: DashboardDocument,
                     variables: [String: String],
-                    lokiVars: [(String, String)]
+                    lokiVars: [(String, String)],
+                    fetchedAt: Date
                 ) in
                     let doc = try await client.fetchDashboard(uid: targetUID)
                     var nextVars: [String: String] = [:]
@@ -974,22 +1031,35 @@ struct DashboardDetailView: View {
                         guard let label = v.lokiLabelName else { return nil }
                         return (v.name, label)
                     }
-                    return (doc, nextVars, lokiVars)
+                    return (doc, nextVars, lokiVars, Date())
                 }.value
-                guard !Task.isCancelled, loadGeneration == gen else { return }
+                guard !Task.isCancelled,
+                      loadGeneration == gen,
+                      currentConnectionRevision == expectedRevision
+                else { return }
 
-                if document != fetched.document {
-                    document = fetched.document
-                }
-                loadedDashboardUID = targetUID
-                loadedServerID = currentServerID
-                if variableValues != fetched.variables {
-                    variableValues = fetched.variables
-                }
-                if !preserveUserVariables && !dynamicVariableOptions.isEmpty {
-                    dynamicVariableOptions = [:]
-                } else if preserveUserVariables && dynamicVariableOptions.isEmpty && !existingOptions.isEmpty {
-                    dynamicVariableOptions = existingOptions
+                if hasVisibleCache {
+                    // Hold the refreshed document & variables until panel queries finish so
+                    // on-screen state and cached snapshots never mix a new schema with old data.
+                    pendingDoc = fetched.document
+                    pendingVars = fetched.variables
+                    pendingDocFetchedAt = fetched.fetchedAt
+                } else {
+                    if document != fetched.document {
+                        document = fetched.document
+                    }
+                    loadedDashboardUID = targetUID
+                    loadedServerID = currentServerID
+                    loadedConnectionRevision = expectedRevision
+                    documentFetchedAt = fetched.fetchedAt
+                    if variableValues != fetched.variables {
+                        variableValues = fetched.variables
+                    }
+                    if !preserveUserVariables && !dynamicVariableOptions.isEmpty {
+                        dynamicVariableOptions = [:]
+                    } else if preserveUserVariables && dynamicVariableOptions.isEmpty && !existingOptions.isEmpty {
+                        dynamicVariableOptions = existingOptions
+                    }
                 }
 
                 // Populate Loki label picker options concurrently off the main thread so a slow
@@ -998,6 +1068,7 @@ struct DashboardDetailView: View {
                     ?? (currentServerID == appState.activeServerID ? appState.lokiDatasources.first?.uid : nil)
                 if let lokiUID, !fetched.lokiVars.isEmpty {
                     let queryVars = fetched.lokiVars
+                    let targetDoc = fetched.document
                     variableOptionsTask = Task.detached(priority: .utility) {
                         var collected: [String: [String]] = [:]
                         await withTaskGroup(of: (String, [String]).self) { group in
@@ -1014,19 +1085,44 @@ struct DashboardDetailView: View {
                         guard !Task.isCancelled, !collected.isEmpty else { return }
                         let finalOptions = collected
                         await MainActor.run {
-                            guard loadGeneration == gen else { return }
+                            guard loadGeneration == gen,
+                                  currentConnectionRevision == expectedRevision
+                            else { return }
                             if dynamicVariableOptions != finalOptions {
                                 dynamicVariableOptions = finalOptions
-                                persistCacheSnapshot()
+                                // Patch only the last committed snapshot if it matches the fetched
+                                // document; otherwise queryAll will commit everything together.
+                                if var committed = committedSnapshot,
+                                   committed.serverID == currentServerID,
+                                   committed.dashboardUID == targetUID,
+                                   committed.document == targetDoc
+                                {
+                                    committed.dynamicVariableOptions = finalOptions
+                                    committedSnapshot = committed
+                                    appState.cacheDashboard(committed, expectedRevision: expectedRevision)
+                                }
                             }
                         }
                     }
                 }
             }
-            guard !Task.isCancelled, loadGeneration == gen else { return }
-            await queryAll(generation: gen, existingClient: client)
+            guard !Task.isCancelled,
+                  loadGeneration == gen,
+                  currentConnectionRevision == expectedRevision
+            else { return }
+            await queryAll(
+                generation: gen,
+                existingClient: client,
+                pendingDocument: pendingDoc,
+                pendingVariables: pendingVars,
+                pendingDocumentFetchedAt: pendingDocFetchedAt,
+                expectedRevision: expectedRevision
+            )
         } catch {
-            guard !Task.isCancelled, loadGeneration == gen else { return }
+            guard !Task.isCancelled,
+                  loadGeneration == gen,
+                  currentConnectionRevision == expectedRevision
+            else { return }
             if document != nil && !panelData.isEmpty {
                 // Keep showing the cached dashboard and flag it as stale instead of blanking out.
                 backgroundRefreshFailed = true
@@ -1037,31 +1133,66 @@ struct DashboardDetailView: View {
         }
     }
 
-    private func persistCacheSnapshot() {
-        guard let document, let updatedAt = lastUpdatedAt, isStateAligned else { return }
-        appState.cacheDashboard(
-            CachedDashboardState(
-                serverID: effectiveServerID,
-                dashboardUID: summary.uid,
-                document: document,
-                panelData: panelData,
-                variableValues: variableValues,
-                dynamicVariableOptions: dynamicVariableOptions,
-                timeRange: timeRange,
-                loadDurationMs: loadDurationMs,
-                updatedAt: updatedAt
-            )
+    private func commitSnapshot(
+        document: DashboardDocument,
+        panelData: [Int: PanelRenderData],
+        variableValues: [String: String],
+        timeRange: TimeRangePreset,
+        loadDurationMs: Int?,
+        updatedAt: Date,
+        documentFetchedAt: Date,
+        expectedRevision: Int
+    ) {
+        guard isStateAligned, currentConnectionRevision == expectedRevision else { return }
+        let snapshot = CachedDashboardState(
+            serverID: effectiveServerID,
+            dashboardUID: summary.uid,
+            document: document,
+            panelData: panelData,
+            variableValues: variableValues,
+            dynamicVariableOptions: dynamicVariableOptions,
+            timeRange: timeRange,
+            loadDurationMs: loadDurationMs,
+            updatedAt: updatedAt,
+            documentFetchedAt: documentFetchedAt,
+            connectionFingerprint: appState.connectionFingerprint(for: effectiveServerID)
         )
+        committedSnapshot = snapshot
+        appState.cacheDashboard(snapshot, expectedRevision: expectedRevision)
     }
 
-    private func queryAll(generation: Int, existingClient: GrafanaClient?) async {
-        let panels = Self.flattenPanels(document)
+    private func queryAll(
+        generation: Int,
+        existingClient: GrafanaClient?,
+        pendingDocument: DashboardDocument?,
+        pendingVariables: [String: String]?,
+        pendingDocumentFetchedAt: Date?,
+        expectedRevision: Int
+    ) async {
+        let effectiveDoc = pendingDocument ?? document
+        let effectiveVars = pendingVariables ?? variableValues
+        let panels = Self.flattenPanels(effectiveDoc)
         guard !panels.isEmpty else {
-            if loadGeneration == generation {
-                lastUpdatedAt = Date()
+            if loadGeneration == generation, currentConnectionRevision == expectedRevision {
+                let now = Date()
+                if let pendingDocument { document = pendingDocument }
+                if let pendingVariables { variableValues = pendingVariables }
+                if let pendingDocumentFetchedAt { documentFetchedAt = pendingDocumentFetchedAt }
+                lastUpdatedAt = now
                 backgroundRefreshFailed = false
                 errorMessage = nil
-                persistCacheSnapshot()
+                if let doc = document {
+                    commitSnapshot(
+                        document: doc,
+                        panelData: panelData,
+                        variableValues: variableValues,
+                        timeRange: timeRange,
+                        loadDurationMs: loadDurationMs,
+                        updatedAt: now,
+                        documentFetchedAt: documentFetchedAt ?? now,
+                        expectedRevision: expectedRevision
+                    )
+                }
                 isLoading = false
                 isRefreshingInBackground = false
             }
@@ -1079,7 +1210,6 @@ struct DashboardDetailView: View {
         }
         let started = Date()
         let selectedTimeRange = timeRange
-        let selectedVars = variableValues
         do {
             let client: GrafanaClient
             if let existingClient {
@@ -1087,7 +1217,10 @@ struct DashboardDetailView: View {
             } else {
                 client = try await appState.makeClientAsync(for: effectiveServerID)
             }
-            guard !Task.isCancelled, loadGeneration == generation else { return }
+            guard !Task.isCancelled,
+                  loadGeneration == generation,
+                  currentConnectionRevision == expectedRevision
+            else { return }
 
             let results: [Int: PanelRenderData]
             if hasVisibleCache {
@@ -1097,7 +1230,7 @@ struct DashboardDetailView: View {
                     await client.queryPanels(
                         panels,
                         timeRange: selectedTimeRange,
-                        variables: selectedVars,
+                        variables: effectiveVars,
                         onBatch: nil
                     )
                 }.value
@@ -1106,7 +1239,9 @@ struct DashboardDetailView: View {
                 // quickly without flooding `@MainActor` with back-to-back layout passes.
                 let coalescer = PanelBatchCoalescer { merged in
                     await MainActor.run {
-                        guard loadGeneration == generation else { return }
+                        guard loadGeneration == generation,
+                              currentConnectionRevision == expectedRevision
+                        else { return }
                         var updated = panelData
                         var changed = false
                         for (panelID, renderData) in merged where updated[panelID] != renderData {
@@ -1122,7 +1257,7 @@ struct DashboardDetailView: View {
                     await client.queryPanels(
                         panels,
                         timeRange: selectedTimeRange,
-                        variables: selectedVars
+                        variables: effectiveVars
                     ) { batch in
                         await coalescer.enqueue(batch)
                     }
@@ -1130,17 +1265,130 @@ struct DashboardDetailView: View {
                 await coalescer.cancel()
             }
 
-            guard !Task.isCancelled, loadGeneration == generation else { return }
-            if panelData != results {
-                panelData = results
+            guard !Task.isCancelled,
+                  loadGeneration == generation,
+                  currentConnectionRevision == expectedRevision
+            else { return }
+
+            let durationMs = Int(Date().timeIntervalSince(started) * 1000)
+
+            if hasVisibleCache {
+                // Merge per-panel results so transient query errors never overwrite good cached
+                // values or advance the freshness timestamp.
+                var merged = panelData
+                var succeededCount = 0
+                var failedCount = 0
+                var firstError: String?
+
+                for (panelID, newData) in results {
+                    if case .error(let msg) = newData {
+                        failedCount += 1
+                        if firstError == nil { firstError = msg }
+                        if let existing = panelData[panelID], case .error = existing {
+                            merged[panelID] = newData
+                        } else if panelData[panelID] == nil {
+                            merged[panelID] = newData
+                        }
+                    } else {
+                        succeededCount += 1
+                        merged[panelID] = newData
+                    }
+                }
+
+                if failedCount > 0 {
+                    // Partial or full failure: keep cached values for failed panels, apply
+                    // successful updates, flag as Stale, and do NOT advance `lastUpdatedAt`.
+                    if succeededCount > 0, panelData != merged {
+                        panelData = merged
+                        if let doc = document, let previousUpdatedAt = lastUpdatedAt {
+                            commitSnapshot(
+                                document: doc,
+                                panelData: merged,
+                                variableValues: variableValues,
+                                timeRange: timeRange,
+                                loadDurationMs: loadDurationMs,
+                                updatedAt: previousUpdatedAt,
+                                documentFetchedAt: documentFetchedAt ?? previousUpdatedAt,
+                                expectedRevision: expectedRevision
+                            )
+                        }
+                    }
+                    backgroundRefreshFailed = true
+                    errorMessage = firstError
+                } else {
+                    // Full success: atomically commit document, variables, panels, and timestamp.
+                    let now = Date()
+                    if let pendingDocument, document != pendingDocument {
+                        document = pendingDocument
+                    }
+                    if let pendingVariables, variableValues != pendingVariables {
+                        variableValues = pendingVariables
+                    }
+                    if let pendingDocumentFetchedAt {
+                        documentFetchedAt = pendingDocumentFetchedAt
+                    }
+                    if panelData != results {
+                        panelData = results
+                    }
+                    loadDurationMs = durationMs
+                    lastUpdatedAt = now
+                    backgroundRefreshFailed = false
+                    errorMessage = nil
+                    if let doc = document {
+                        commitSnapshot(
+                            document: doc,
+                            panelData: results,
+                            variableValues: variableValues,
+                            timeRange: timeRange,
+                            loadDurationMs: durationMs,
+                            updatedAt: now,
+                            documentFetchedAt: documentFetchedAt ?? now,
+                            expectedRevision: expectedRevision
+                        )
+                    }
+                }
+            } else {
+                let now = Date()
+                if panelData != results {
+                    panelData = results
+                }
+                loadDurationMs = durationMs
+                let anyNonError = results.values.contains { value in
+                    if case .error = value { return false }
+                    return true
+                }
+                let firstError: String? = results.values.compactMap { value in
+                    if case .error(let msg) = value { return msg }
+                    return nil
+                }.first
+
+                if !results.isEmpty && !anyNonError {
+                    // All panels errored on a cold load: show the errors without poisoning the cache.
+                    backgroundRefreshFailed = true
+                    errorMessage = firstError
+                } else {
+                    lastUpdatedAt = now
+                    backgroundRefreshFailed = (firstError != nil)
+                    errorMessage = firstError
+                    if let doc = document {
+                        commitSnapshot(
+                            document: doc,
+                            panelData: results,
+                            variableValues: variableValues,
+                            timeRange: timeRange,
+                            loadDurationMs: durationMs,
+                            updatedAt: now,
+                            documentFetchedAt: documentFetchedAt ?? now,
+                            expectedRevision: expectedRevision
+                        )
+                    }
+                }
             }
-            loadDurationMs = Int(Date().timeIntervalSince(started) * 1000)
-            lastUpdatedAt = Date()
-            backgroundRefreshFailed = false
-            errorMessage = nil
-            persistCacheSnapshot()
         } catch {
-            guard !Task.isCancelled, loadGeneration == generation else { return }
+            guard !Task.isCancelled,
+                  loadGeneration == generation,
+                  currentConnectionRevision == expectedRevision
+            else { return }
             if hasVisibleCache {
                 backgroundRefreshFailed = true
             }
@@ -1784,7 +2032,8 @@ struct DashboardPagerView: View {
                         serverID: appState.activeServerID,
                         isActive: dash.uid == currentActive.uid,
                         showsNavigationChrome: false,
-                        initialSnapshot: appState.cachedDashboard(for: dash.uid, serverID: appState.activeServerID)
+                        initialSnapshot: appState.cachedDashboard(for: dash.uid, serverID: appState.activeServerID),
+                        initialConnectionRevision: appState.connectionRevision(for: appState.activeServerID)
                     )
                     .containerRelativeFrame(.horizontal)
                     .id(dash.uid)
