@@ -3,6 +3,43 @@ import UserNotifications
 
 #if os(iOS)
 import BackgroundTasks
+
+/// Minimal surface of `BGAppRefreshTask` so background refresh launch and expiration can be
+/// exercised off the main thread in tests without instantiating `BGTask` directly.
+internal protocol BackgroundRefreshTaskHandling: AnyObject {
+    var expirationHandler: (() -> Void)? { get set }
+    func setTaskCompleted(success: Bool)
+}
+
+extension BGAppRefreshTask: BackgroundRefreshTaskHandling {}
+
+/// Bridges `BGTask.expirationHandler` (which `BGTaskScheduler` invokes on a background queue)
+/// with the `@MainActor` refresh `Task`, even if expiration fires before the task is attached.
+private final class BackgroundRefreshExpiry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var expired = false
+    private var task: Task<Void, Never>?
+
+    func attach(_ task: Task<Void, Never>) {
+        let shouldCancel: Bool = lock.withLock {
+            self.task = task
+            return expired
+        }
+        if shouldCancel { task.cancel() }
+    }
+
+    func expire() {
+        let running: Task<Void, Never>? = lock.withLock {
+            expired = true
+            return task
+        }
+        running?.cancel()
+    }
+
+    func clear() {
+        lock.withLock { task = nil }
+    }
+}
 #endif
 
 enum NotificationEnableResult: Equatable, Sendable {
@@ -49,7 +86,7 @@ final class AlertNotificationManager: NSObject, UNUserNotificationCenterDelegate
     }
 
     static let shared = AlertNotificationManager()
-    static let backgroundTaskID = "app.girafana.alertcheck"
+    nonisolated static let backgroundTaskID = "app.girafana.alertcheck"
 
     private let store: CredentialStore
     private let fetchSettingsHandler: @MainActor () async -> NotificationDeliverySettings
@@ -133,15 +170,7 @@ final class AlertNotificationManager: NSObject, UNUserNotificationCenterDelegate
         didConfigure = true
 
         #if os(iOS)
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.backgroundTaskID, using: nil) { task in
-            guard let refreshTask = task as? BGAppRefreshTask else {
-                task.setTaskCompleted(success: false)
-                return
-            }
-            Task { @MainActor in
-                await Self.shared.handleBackgroundRefresh(refreshTask)
-            }
-        }
+        Self.registerBackgroundRefreshTask()
         #elseif os(macOS)
         startMacBackgroundPollingIfNeeded()
         #endif
@@ -611,20 +640,48 @@ final class AlertNotificationManager: NSObject, UNUserNotificationCenterDelegate
     }
 
     #if os(iOS)
-    private func handleBackgroundRefresh(_ task: BGAppRefreshTask) async {
-        scheduleBackgroundCheck()
-        let work = Task { () -> Bool in
-            let ok = await self.pollAlertsOnce()
-            // Also keeps this device on the relay without the app being opened, for example after
-            // the relay lost its data and needs this device to put its webhooks back.
-            await PushRelayManager.shared.refresh()
-            return ok
+    /// Registers the background refresh handler outside `@MainActor`. When `using: nil` is passed,
+    /// `BGTaskScheduler` invokes both the launch handler and `expirationHandler` on a private
+    /// background queue; a closure created inside a `@MainActor` method inherits `@MainActor`
+    /// isolation in Swift 6 and traps at runtime when called off the main queue.
+    private nonisolated static func registerBackgroundRefreshTask() {
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: backgroundTaskID, using: nil) { task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            startBackgroundRefresh(refreshTask)
         }
+    }
+
+    internal nonisolated static func startBackgroundRefresh(
+        _ task: any BackgroundRefreshTaskHandling,
+        performRefresh: @escaping @MainActor () async -> Bool = {
+            await AlertNotificationManager.shared.runBackgroundRefreshWork()
+        }
+    ) {
+        nonisolated(unsafe) let refreshTask = task
+        let expiry = BackgroundRefreshExpiry()
         task.expirationHandler = {
-            work.cancel()
+            expiry.expire()
         }
-        let ok = await work.value
-        task.setTaskCompleted(success: ok)
+        let work = Task { @MainActor in
+            defer { expiry.clear() }
+            let ok = await performRefresh()
+            refreshTask.setTaskCompleted(success: ok && !Task.isCancelled)
+        }
+        expiry.attach(work)
+    }
+
+    private func runBackgroundRefreshWork() async -> Bool {
+        scheduleBackgroundCheck()
+        guard !Task.isCancelled else { return false }
+        let ok = await pollAlertsOnce()
+        guard !Task.isCancelled else { return false }
+        // Also keeps this device on the relay without the app being opened, for example after
+        // the relay lost its data and needs this device to put its webhooks back.
+        await PushRelayManager.shared.refresh()
+        return ok
     }
     #endif
 
