@@ -388,6 +388,12 @@ struct DashboardDetailView: View {
             .padding(.top, 10)
             .padding(.bottom, 32)
         }
+        .girafanaWallboardAutoScroll(
+            appState.rotationPrefs.scroll,
+            deadline: appState.rotationDeadline,
+            turn: appState.rotationTurn,
+            cycleSeconds: appState.rotationPrefs.interval.rawValue
+        )
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width

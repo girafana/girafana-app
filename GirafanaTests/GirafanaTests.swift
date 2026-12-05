@@ -430,6 +430,123 @@ final class GirafanaTests: XCTestCase {
         XCTAssertEqual(sortedByRPSDesc.map { $0[3] }, ["1,240", "890", "630", "410", "95"])
     }
 
+    func testWallboardStepsFinishBeforeTheSwitch() {
+        typealias Timing = WallboardScrollTiming
+        // A 15-second turn and a dashboard four screens-worth below the screen: the end stands
+        // still for 3 seconds, and the four moves share the 12 before that.
+        let moves = Timing.schedule(stepping: true, timeLeft: 15, turn: 15, from: 0, to: 3200, viewport: 1000)
+        XCTAssertEqual(moves, [
+            .init(start: 2, seconds: 1, to: 800),
+            .init(start: 5, seconds: 1, to: 1600),
+            .init(start: 8, seconds: 1, to: 2400),
+            .init(start: 11, seconds: 1, to: 3200)
+        ])
+
+        // Too tall for stops of a screen each: fewer, longer moves, still done in time.
+        let tall = Timing.schedule(stepping: true, timeLeft: 15, turn: 15, from: 0, to: 8000, viewport: 1000)
+        XCTAssertEqual(tall.count, 4)
+        XCTAssertEqual(tall.last?.to, 8000)
+        XCTAssertEqual(tall.last?.end ?? 0, 12, accuracy: 0.001)
+
+        // A long turn: the stops it needs, each longer.
+        let slow = Timing.schedule(stepping: true, timeLeft: 300, turn: 300, from: 0, to: 1600, viewport: 1000)
+        XCTAssertEqual(slow.map(\.start), [147, 295])
+
+        // Halfway down after a pause: the rest, in the time that's left.
+        let resumed = Timing.schedule(stepping: true, timeLeft: 9, turn: 15, from: 1600, to: 3200, viewport: 1000)
+        XCTAssertEqual(resumed.map(\.to), [2400, 3200])
+        XCTAssertEqual(resumed.last?.end ?? 0, 6, accuracy: 0.001)
+    }
+
+    func testWallboardScheduleSurvivesLateStartsAndWakes() {
+        typealias Timing = WallboardScrollTiming
+        for stepping in [true, false] {
+            for startDelay in [0.0, 0.004, 0.05, 0.2] {
+                // The schedule is made a moment into the turn, and every wake is a little late.
+                let timeLeft = 15 - startDelay
+                let moves = Timing.schedule(
+                    stepping: stepping,
+                    timeLeft: timeLeft,
+                    turn: 15,
+                    topHold: stepping ? 0 : 3 - startDelay,
+                    from: 0,
+                    to: 3200,
+                    viewport: 1000
+                )
+                XCTAssertEqual(moves.count, stepping ? 4 : 9, "start delay \(startDelay)")
+                XCTAssertEqual(moves.last?.to, 3200)
+                for wakeDelay in [0.0, 0.03, 0.4] {
+                    for move in moves {
+                        let startsWith = timeLeft - move.start - wakeDelay
+                        let seconds = Timing.clipped(move.seconds, timeLeft: startsWith)
+                        XCTAssertLessThanOrEqual(seconds, max(0, startsWith) + 0.0001)
+                    }
+                    // The end is reached with the end hold (3 s) still to come, bar the late wake.
+                    let last = moves[moves.count - 1]
+                    XCTAssertLessThanOrEqual(last.end + wakeDelay, timeLeft - 3 + wakeDelay + 0.0001)
+                }
+            }
+        }
+    }
+
+    func testWallboardLateMovesNeverPassTheSwitch() {
+        typealias Timing = WallboardScrollTiming
+        // More below the screen once the end hold has begun: straight there, in the time left.
+        for stepping in [true, false] {
+            let late = Timing.schedule(stepping: stepping, timeLeft: 0.6, turn: 15, from: 3000, to: 3300, viewport: 1000)
+            XCTAssertEqual(late, [.init(start: 0, seconds: 0.6, to: 3300)])
+
+            // Too little to animate: a jump.
+            let last = Timing.schedule(stepping: stepping, timeLeft: 0.1, turn: 15, from: 3000, to: 3300, viewport: 1000)
+            XCTAssertEqual(last, [.init(start: 0, seconds: 0, to: 3300)])
+
+            // The turn is over: nothing.
+            XCTAssertEqual(Timing.schedule(stepping: stepping, timeLeft: 0, turn: 15, from: 3000, to: 3300, viewport: 1000), [])
+            XCTAssertEqual(Timing.schedule(stepping: stepping, timeLeft: -0.2, turn: 15, from: 3000, to: 3300, viewport: 1000), [])
+            // Already at the end: nothing.
+            XCTAssertEqual(Timing.schedule(stepping: stepping, timeLeft: 10, turn: 15, from: 3300, to: 3300, viewport: 1000), [])
+        }
+        XCTAssertEqual(Timing.clipped(1, timeLeft: 0.6), 0.6)
+        XCTAssertEqual(Timing.clipped(1, timeLeft: 0.1), 0)
+        XCTAssertEqual(Timing.clipped(1, timeLeft: -1), 0)
+    }
+
+    func testWallboardGlideReachesTheEndBeforeTheSwitch() {
+        // 30 seconds: 4 at the top, 4 kept for the end, and 22 one-second moves between.
+        let moves = WallboardScrollTiming.schedule(
+            stepping: false,
+            timeLeft: 30,
+            turn: 30,
+            topHold: 4,
+            from: 0,
+            to: 2200,
+            viewport: 1000
+        )
+        XCTAssertEqual(moves.count, 22)
+        XCTAssertEqual(moves.first, .init(start: 4, seconds: 1, to: 100))
+        XCTAssertEqual(moves.last?.to, 2200)
+        XCTAssertEqual(moves.last?.end ?? 0, 26, accuracy: 0.001)
+    }
+
+    func testRotationPreferencesSavedBeforeScrollingStillLoad() throws {
+        // What earlier versions saved: no scroll setting.
+        let saved = Data(#"{"interval":60,"scope":"Favorites Only","keepScreenAwake":false}"#.utf8)
+        let prefs = try JSONDecoder().decode(RotationPreferences.self, from: saved)
+        XCTAssertEqual(prefs.interval, .s60)
+        XCTAssertEqual(prefs.scope, .favorites)
+        XCTAssertFalse(prefs.keepScreenAwake)
+        XCTAssertEqual(prefs.scroll, .smooth)
+
+        // A value from a newer version doesn't cost the settings this one knows.
+        let newer = Data(#"{"interval":60,"scope":"Favorites Only","keepScreenAwake":false,"scroll":"sideways"}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(RotationPreferences.self, from: newer), prefs)
+
+        var chosen = prefs
+        chosen.scroll = .steps
+        let roundTrip = try JSONDecoder().decode(RotationPreferences.self, from: JSONEncoder().encode(chosen))
+        XCTAssertEqual(roundTrip, chosen)
+    }
+
     func testLocalLayoutPreferencesPersistenceAndServerCleanup() throws {
         let suiteName = "app.girafana.tests.layout.\(UUID().uuidString)"
         defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }

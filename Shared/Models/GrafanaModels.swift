@@ -1199,19 +1199,151 @@ public enum RotationScope: String, CaseIterable, Identifiable, Codable, Sendable
     public var id: String { rawValue }
 }
 
+/// What a rotating wallboard on Apple TV does with a dashboard taller than the screen. Nobody
+/// holds the remote there, so without it the panels below the screen are never seen.
+public enum WallboardScroll: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// Moves down slowly the whole time the dashboard is up.
+    case smooth
+    /// Stands still to be read, then moves down most of a screen at a time.
+    case steps
+    /// Shows the top only.
+    case off
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .smooth: return "Scroll Continuously"
+        case .steps: return "Scroll in Steps"
+        case .off: return "Don’t Scroll"
+        }
+    }
+}
+
+/// When a rotating wallboard moves a tall dashboard: a schedule worked out from the time its
+/// turn has left, so that the end is on screen, and stands still for a moment, before the
+/// wallboard switches. Nothing in it runs past the end of the turn.
+public enum WallboardScrollTiming {
+    /// How long the top and the end stand still, when the turn has room for it.
+    public static let hold: Double = 4
+    /// How long a move between two stops takes.
+    public static let moveSeconds: Double = 1
+    /// A stop shorter than this can't be read, so a short turn makes fewer, longer moves instead.
+    public static let shortestDwell: Double = 2
+    /// Continuous scrolling is a chain of straight moves about this long.
+    public static let segment: Double = 1
+    /// A move shorter than this isn't worth animating: it jumps.
+    public static let shortestMove: Double = 0.15
+
+    /// How long the top, and later the end, stands still in a turn of `turn` seconds.
+    public static func hold(turn: Double) -> Double {
+        min(hold, max(0, turn) / 5)
+    }
+
+    /// One move of the schedule.
+    public struct Move: Equatable, Sendable {
+        /// When it starts, in seconds after the schedule was made.
+        public var start: Double
+        /// How long it takes. Zero is a jump.
+        public var seconds: Double
+        /// Where it ends, as an offset from the top.
+        public var to: Double
+
+        public init(start: Double, seconds: Double, to: Double) {
+            self.start = start
+            self.seconds = seconds
+            self.to = to
+        }
+
+        public var end: Double { start + seconds }
+    }
+
+    /// The moves that take a dashboard from `from` down to `to` in what's left of its turn.
+    /// The time for the end to stand still comes off first, then `topHold` at the start (a
+    /// fresh turn, still at the top); the moves share what's between. Stepping makes stops of
+    /// most of a screen, as many as fit with time to read each; otherwise it's one steady
+    /// glide. With no room left for either, one short move goes straight to the end.
+    public static func schedule(
+        stepping: Bool,
+        timeLeft: Double,
+        turn: Double,
+        topHold: Double = 0,
+        from: Double,
+        to: Double,
+        viewport: Double
+    ) -> [Move] {
+        let distance = to - from
+        guard timeLeft > 0, distance > 1 else { return [] }
+        let endHold = hold(turn: turn)
+        let begin = min(max(0, topHold), max(0, timeLeft - endHold))
+        let window = timeLeft - endHold - begin
+        guard window >= 2 * shortestMove else {
+            return [Move(start: 0, seconds: clipped(moveSeconds, timeLeft: timeLeft), to: to)]
+        }
+
+        if stepping {
+            let preferred = max(1, Int((distance / max(200, viewport * 0.8)).rounded(.up)))
+            // A tenth of a stop's grace: a schedule made a moment into the turn keeps the
+            // stops a whole turn has room for.
+            let fitting = max(1, Int(window / (shortestDwell + moveSeconds) + 0.1))
+            let count = min(preferred, fitting)
+            let each = window / Double(count)
+            let move = min(moveSeconds, each)
+            return (1...count).map { index in
+                Move(
+                    start: begin + Double(index) * each - move,
+                    seconds: move,
+                    to: from + distance * Double(index) / Double(count)
+                )
+            }
+        }
+
+        let count = max(1, Int((window / segment).rounded(.up)))
+        let each = window / Double(count)
+        return (1...count).map { index in
+            Move(
+                start: begin + Double(index - 1) * each,
+                seconds: each,
+                to: from + distance * Double(index) / Double(count)
+            )
+        }
+    }
+
+    /// A move's length when it starts with `timeLeft` in the turn: never past the turn's end,
+    /// and zero (a jump) when that leaves too little to animate.
+    public static func clipped(_ seconds: Double, timeLeft: Double) -> Double {
+        let fits = min(seconds, max(0, timeLeft))
+        return fits < shortestMove ? 0 : fits
+    }
+}
+
 public struct RotationPreferences: Codable, Sendable, Equatable {
     public var interval: RotationInterval
     public var scope: RotationScope
     public var keepScreenAwake: Bool
+    public var scroll: WallboardScroll
 
     public init(
         interval: RotationInterval = .s30,
         scope: RotationScope = .all,
-        keepScreenAwake: Bool = true
+        keepScreenAwake: Bool = true,
+        scroll: WallboardScroll = .smooth
     ) {
         self.interval = interval
         self.scope = scope
         self.keepScreenAwake = keepScreenAwake
+        self.scroll = scroll
+    }
+
+    /// Preferences saved before a setting existed, or by a newer version with a value this one
+    /// doesn't know, still load: what's missing or unknown takes its default.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = RotationPreferences()
+        interval = (try? values.decode(RotationInterval.self, forKey: .interval)) ?? defaults.interval
+        scope = (try? values.decode(RotationScope.self, forKey: .scope)) ?? defaults.scope
+        keepScreenAwake = (try? values.decode(Bool.self, forKey: .keepScreenAwake)) ?? defaults.keepScreenAwake
+        scroll = (try? values.decode(WallboardScroll.self, forKey: .scroll)) ?? defaults.scroll
     }
 }
 

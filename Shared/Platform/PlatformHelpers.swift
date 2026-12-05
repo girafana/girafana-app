@@ -295,7 +295,144 @@ extension EnvironmentValues {
     @Entry var girafanaPanelFocusEnabled: Bool = true
 }
 
+// MARK: - Apple TV Wallboard Scrolling
+
+public extension View {
+    /// On a scroll view: while a rotating wallboard's turn counts down to `deadline`, a
+    /// dashboard taller than the screen moves down by itself so that its end is on screen
+    /// before the wallboard switches, and starts again from the top with every new `turn`,
+    /// also when the same dashboard stays up. A nil deadline (paused, not rotating) keeps it
+    /// where it is. Only on Apple TV, where a rotating wallboard has nobody at the remote.
+    @ViewBuilder
+    func girafanaWallboardAutoScroll(
+        _ mode: WallboardScroll,
+        deadline: ContinuousClock.Instant?,
+        turn: Int,
+        cycleSeconds: Int
+    ) -> some View {
+        #if os(tvOS)
+        modifier(TVWallboardAutoScroll(mode: mode, deadline: deadline, turn: turn, cycleSeconds: cycleSeconds))
+        #else
+        self
+        #endif
+    }
+}
+
 #if os(tvOS)
+private struct TVWallboardAutoScroll: ViewModifier {
+    let mode: WallboardScroll
+    let deadline: ContinuousClock.Instant?
+    let turn: Int
+    let cycleSeconds: Int
+
+    @State private var position = ScrollPosition(edge: .top)
+    /// How far the content reaches below the screen, and how tall the screen part is.
+    @State private var overflow: CGFloat = 0
+    @State private var viewport: CGFloat = 0
+    /// How far down it has moved, and in which turn: a pause keeps its place, a new turn starts
+    /// from the top and stands still there until `topHoldEnds`.
+    @State private var y: CGFloat = 0
+    @State private var shownTurn: Int?
+    @State private var topHoldEnds: ContinuousClock.Instant?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Less than this below the screen isn't worth moving for.
+    private static let worthScrolling: CGFloat = 40
+
+    /// Everything a schedule is made from. When any of it changes (a new turn, a pause, a
+    /// panel that grew) the moves still to come are scheduled again from where it stands.
+    private struct Run: Equatable {
+        var deadline: ContinuousClock.Instant?
+        var turn: Int
+        var stepping: Bool
+        var overflow: CGFloat
+        var viewport: CGFloat
+    }
+
+    private var current: Run? {
+        guard mode != .off, let deadline, overflow > Self.worthScrolling else { return nil }
+        // Reduce Motion: no long glide, only the short moves between stops.
+        return Run(deadline: deadline, turn: turn, stepping: mode == .steps || reduceMotion, overflow: overflow, viewport: viewport)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($position)
+            .onScrollGeometryChange(for: [CGFloat].self) { geometry in
+                [
+                    max(0, geometry.contentSize.height + geometry.contentInsets.top + geometry.contentInsets.bottom - geometry.containerSize.height).rounded(),
+                    geometry.containerSize.height.rounded()
+                ]
+            } action: { _, new in
+                overflow = new[0]
+                viewport = new[1]
+            }
+            .task(id: current) {
+                if let current, let deadline = current.deadline {
+                    await run(current, until: deadline)
+                }
+            }
+    }
+
+    /// Makes the schedule for what's left of the turn and follows it. Every move starts at its
+    /// own time before the deadline, however late this got going, and none runs past it.
+    private func run(_ run: Run, until deadline: ContinuousClock.Instant) async {
+        let clock = ContinuousClock()
+        func timeLeft() -> Double {
+            let left = clock.now.duration(to: deadline)
+            return Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18
+        }
+        let turnSeconds = Double(max(1, cycleSeconds))
+
+        if shownTurn != run.turn {
+            shownTurn = run.turn
+            let back = y > 1 ? WallboardScrollTiming.clipped(WallboardScrollTiming.moveSeconds, timeLeft: timeLeft()) : 0
+            y = 0
+            if back > 0 {
+                withAnimation(.easeInOut(duration: back)) { position.scrollTo(edge: .top) }
+            } else {
+                position.scrollTo(edge: .top)
+            }
+            // Stepping stands still at the top anyway, before its first move.
+            let hold = run.stepping ? 0 : WallboardScrollTiming.hold(turn: turnSeconds)
+            topHoldEnds = clock.now.advanced(by: .seconds(back + hold))
+        }
+
+        let made = clock.now
+        let left = timeLeft()
+        let topHold = topHoldEnds.map { made.duration(to: $0) }.map {
+            Double($0.components.seconds) + Double($0.components.attoseconds) / 1e18
+        } ?? 0
+        let moves = WallboardScrollTiming.schedule(
+            stepping: run.stepping,
+            timeLeft: left,
+            turn: turnSeconds,
+            topHold: topHold,
+            from: y,
+            to: run.overflow,
+            viewport: run.viewport
+        )
+        for move in moves {
+            do {
+                try await Task.sleep(until: made.advanced(by: .seconds(move.start)), clock: clock)
+            } catch {
+                return
+            }
+            let remaining = timeLeft()
+            guard remaining > 0 else { return }
+            let seconds = WallboardScrollTiming.clipped(move.seconds, timeLeft: remaining)
+            y = move.to
+            if seconds > 0 {
+                withAnimation(run.stepping ? .easeInOut(duration: seconds) : .linear(duration: seconds)) {
+                    position.scrollTo(y: move.to)
+                }
+            } else {
+                position.scrollTo(y: move.to)
+            }
+        }
+    }
+}
+
 private struct TVPanelFocusModifier: ViewModifier {
     let cornerRadius: CGFloat
     @Environment(\.girafanaPanelFocusEnabled) private var isEnabled
