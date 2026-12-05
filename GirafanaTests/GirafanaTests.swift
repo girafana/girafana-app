@@ -1889,6 +1889,129 @@ final class GirafanaTests: XCTestCase {
         XCTAssertEqual(expiringTask.completionResults, [false])
     }
     #endif
+
+    @MainActor
+    func testPanelCardEqualityDetectsDashboardRenameForPinning() {
+        let metrics = DisplayMetrics(isWide: true, prefs: DisplayPreferences())
+        let serverID = UUID()
+        let oldPin = PinnedPanelConfig(
+            serverID: serverID,
+            serverName: "Prod",
+            dashboardUID: "dash-1",
+            dashboardTitle: "Old Title",
+            panelID: 4,
+            panelTitle: "CPU",
+            timeRange: .h6
+        )
+        let renamedPin = PinnedPanelConfig(
+            serverID: serverID,
+            serverName: "Prod",
+            dashboardUID: "dash-1",
+            dashboardTitle: "Renamed Title",
+            panelID: 4,
+            panelTitle: "CPU",
+            timeRange: .h6
+        )
+        let cardA = StatPanelCard(pinConfig: oldPin, title: "CPU", data: .empty, metrics: metrics, isPinned: false, onTogglePin: {})
+        let cardB = StatPanelCard(pinConfig: renamedPin, title: "CPU", data: .empty, metrics: metrics, isPinned: false, onTogglePin: {})
+        XCTAssertNotEqual(cardA, cardB)
+    }
+
+    func testDashboardRefreshMergeIgnoresStaticPanelsAndRefusesMismatchedInputs() {
+        let promDS = DatasourceRef(type: "prometheus", uid: "prom")
+        let queryPanel1 = GrafanaPanel(
+            id: 1, title: "CPU", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "up", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let queryPanel2 = GrafanaPanel(
+            id: 2, title: "Mem", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "mem", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let staticPanel = GrafanaPanel(
+            id: 3, title: "Notes", description: nil, type: "text", datasource: nil,
+            targets: nil, fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+
+        let queryableIDs = DashboardRefreshMerge.queryablePanelIDs(in: [queryPanel1, queryPanel2, staticPanel])
+        XCTAssertEqual(queryableIDs, [1, 2])
+
+        let cached1: PanelRenderData = .stat([StatItem(id: "c1", label: "CPU", formattedValue: "40%", rawValue: 40, color: .green)])
+        let cached2: PanelRenderData = .stat([StatItem(id: "c2", label: "Mem", formattedValue: "60%", rawValue: 60, color: .green)])
+        let fresh1: PanelRenderData = .stat([StatItem(id: "c1", label: "CPU", formattedValue: "45%", rawValue: 45, color: .green)])
+        let existing: [Int: PanelRenderData] = [1: cached1, 2: cached2, 3: .empty]
+
+        // All real queries fail while static queryless panel returns .empty -> must NOT commit or overwrite.
+        let allRealFailed = DashboardRefreshMerge.merge(
+            existing: existing,
+            incoming: [1: .error("timeout"), 2: .error("timeout"), 3: .empty],
+            queryableIDs: queryableIDs,
+            inputsChanged: false
+        )
+        XCTAssertTrue(allRealFailed.failed)
+        XCTAssertFalse(allRealFailed.shouldCommit)
+        XCTAssertEqual(allRealFailed.merged, existing)
+
+        // Partial real failure with same document/variables -> keeps cached panel 2, applies fresh panel 1.
+        let partialSameSchema = DashboardRefreshMerge.merge(
+            existing: existing,
+            incoming: [1: fresh1, 2: .error("timeout"), 3: .empty],
+            queryableIDs: queryableIDs,
+            inputsChanged: false
+        )
+        XCTAssertTrue(partialSameSchema.failed)
+        XCTAssertTrue(partialSameSchema.shouldCommit)
+        XCTAssertEqual(partialSameSchema.merged[1], fresh1)
+        XCTAssertEqual(partialSameSchema.merged[2], cached2)
+
+        // Partial real failure when document/variables changed -> must NOT mix into old snapshot.
+        let partialChangedSchema = DashboardRefreshMerge.merge(
+            existing: existing,
+            incoming: [1: fresh1, 2: .error("timeout"), 3: .empty],
+            queryableIDs: queryableIDs,
+            inputsChanged: true
+        )
+        XCTAssertTrue(partialChangedSchema.failed)
+        XCTAssertFalse(partialChangedSchema.shouldCommit)
+        XCTAssertEqual(partialChangedSchema.merged, existing)
+    }
+
+    @MainActor
+    func testServerConnectionChangeInvalidatesRevisionAndInMemoryCache() {
+        let suiteName = "app.girafana.tests.inmemrev.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let serverID = UUID()
+        let initialProfile = ServerProfile(id: serverID, name: "Prod", baseURL: "https://old.example.com")
+        credStore.upsertServer(initialProfile, token: "glsa_old", makeActive: true)
+
+        let state = AppState(store: credStore)
+        let revBefore = state.connectionRevision(for: serverID)
+        let snapshot = CachedDashboardState(
+            serverID: serverID,
+            dashboardUID: "overview",
+            document: DashboardDocument(uid: "overview", title: "Old", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 12,
+            updatedAt: Date()
+        )
+        state.cacheDashboard(snapshot, expectedRevision: revBefore)
+        XCTAssertNotNil(state.cachedDashboard(for: "overview", serverID: serverID))
+
+        var updated = initialProfile
+        updated.baseURL = "https://new.example.com"
+        state.updateServerMetadata(updated)
+
+        XCTAssertGreaterThan(state.connectionRevision(for: serverID), revBefore)
+        XCTAssertNil(state.cachedDashboard(for: "overview", serverID: serverID))
+        state.cacheDashboard(snapshot, expectedRevision: revBefore)
+        XCTAssertNil(state.cachedDashboard(for: "overview", serverID: serverID))
+    }
 }
 
 #if os(iOS)

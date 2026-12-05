@@ -189,10 +189,13 @@ struct SidebarRootView: View {
             #endif
         case .pinnedDashboard(let pinID):
             if let pinned = appState.pinnedDashboard(id: pinID) {
+                let summary = appState.resolvedDashboardSummary(for: pinned)
                 NavigationStack {
                     DashboardDetailView(
-                        summary: appState.resolvedDashboardSummary(for: pinned),
-                        serverID: pinned.serverID
+                        summary: summary,
+                        serverID: pinned.serverID,
+                        initialSnapshot: appState.cachedDashboard(for: summary.uid, serverID: pinned.serverID),
+                        initialConnectionRevision: appState.connectionRevision(for: pinned.serverID)
                     )
                 }
             } else {
