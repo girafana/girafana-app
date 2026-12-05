@@ -1220,6 +1220,58 @@ public enum WallboardScroll: String, CaseIterable, Identifiable, Codable, Sendab
     }
 }
 
+/// When a rotating wallboard moves a tall dashboard, worked out from the time its turn has left
+/// so that the end is on screen, and stands still for a moment, before the wallboard switches.
+public enum WallboardScrollTiming {
+    /// How long the top and the end stand still, when the turn has room for it.
+    public static let hold: Double = 4
+    /// How long a move between two stops takes.
+    public static let moveSeconds: Double = 1
+    /// A stop shorter than this can't be read, so a short turn makes fewer, longer moves instead.
+    public static let shortestDwell: Double = 2
+    /// Continuous scrolling is a chain of straight moves this long, each aimed afresh, so a
+    /// dashboard that grows while its panels load is still followed to its end.
+    public static let segment: Double = 1
+
+    /// How long the top, and later the end, stands still in a turn of `turn` seconds.
+    public static func hold(turn: Double) -> Double {
+        min(hold, max(0, turn) / 5)
+    }
+
+    /// The moves that take a stepping dashboard down what's left of it.
+    public struct Steps: Equatable, Sendable {
+        public var moves: Int
+        /// How far each move goes. More than a screen when the turn is too short for less.
+        public var stride: Double
+        /// How long it stands still before each move.
+        public var dwell: Double
+        public var moveSeconds: Double
+
+        /// When the last move is done, counted from now.
+        public var seconds: Double { Double(moves) * (dwell + moveSeconds) }
+    }
+
+    /// Stops of most of a screen each, as many as fit before the end has to stand still: the
+    /// time for that comes off first, then the stops share what's left evenly.
+    public static func steps(timeLeft: Double, endHold: Double, remaining: Double, viewport: Double) -> Steps {
+        let available = max(0, timeLeft - endHold)
+        let preferred = max(1, Int((remaining / max(200, viewport * 0.8)).rounded(.up)))
+        let fitting = max(1, Int(available / (shortestDwell + moveSeconds)))
+        let moves = min(preferred, fitting)
+        let each = available / Double(moves)
+        let move = max(0.2, min(moveSeconds, each))
+        return Steps(moves: moves, stride: remaining / Double(moves), dwell: max(0, each - move), moveSeconds: move)
+    }
+
+    /// The next straight move of a continuous scroll: how far, and in how long. With no time
+    /// left before the end has to stand still, it goes there in one move.
+    public static func glide(timeLeft: Double, endHold: Double, remaining: Double) -> (distance: Double, seconds: Double) {
+        let travel = timeLeft - endHold
+        guard travel > segment else { return (remaining, segment) }
+        return (remaining * segment / travel, segment)
+    }
+}
+
 public struct RotationPreferences: Codable, Sendable, Equatable {
     public var interval: RotationInterval
     public var scope: RotationScope

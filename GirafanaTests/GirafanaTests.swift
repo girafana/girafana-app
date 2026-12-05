@@ -430,6 +430,51 @@ final class GirafanaTests: XCTestCase {
         XCTAssertEqual(sortedByRPSDesc.map { $0[3] }, ["1,240", "890", "630", "410", "95"])
     }
 
+    func testWallboardStepsFinishBeforeTheSwitch() {
+        // A 15-second turn and a dashboard four screens-worth below the screen: the end stands
+        // still for 3 seconds, and the four moves share the 12 before that.
+        let hold = WallboardScrollTiming.hold(turn: 15)
+        XCTAssertEqual(hold, 3)
+        let plan = WallboardScrollTiming.steps(timeLeft: 15, endHold: hold, remaining: 3200, viewport: 1000)
+        XCTAssertEqual(plan, .init(moves: 4, stride: 800, dwell: 2, moveSeconds: 1))
+        XCTAssertEqual(plan.seconds, 12)
+
+        // Too tall for stops of a screen each: fewer, longer moves, still done in time.
+        let tall = WallboardScrollTiming.steps(timeLeft: 15, endHold: hold, remaining: 8000, viewport: 1000)
+        XCTAssertEqual(tall.moves, 4)
+        XCTAssertEqual(tall.stride, 2000)
+        XCTAssertLessThanOrEqual(tall.seconds, 12)
+
+        // A long turn: the stops it needs, each longer.
+        let slow = WallboardScrollTiming.steps(timeLeft: 300, endHold: 4, remaining: 1600, viewport: 1000)
+        XCTAssertEqual(slow.moves, 2)
+        XCTAssertEqual(slow.dwell, 147)
+
+        // More below the screen with the turn almost over: one quick move.
+        let late = WallboardScrollTiming.steps(timeLeft: 1, endHold: 3, remaining: 300, viewport: 1000)
+        XCTAssertEqual(late.moves, 1)
+        XCTAssertEqual(late.dwell, 0)
+        XCTAssertLessThanOrEqual(late.seconds, 1)
+    }
+
+    func testWallboardGlideReachesTheEndBeforeTheSwitch() {
+        // 30 seconds, 4 held at the top already, 4 kept for the end: 22 to cover 2200 points.
+        var remaining = 2200.0
+        var timeLeft = 26.0
+        var elapsed = 0.0
+        while remaining > 1 {
+            let move = WallboardScrollTiming.glide(timeLeft: timeLeft, endHold: 4, remaining: remaining)
+            remaining -= move.distance
+            timeLeft -= move.seconds
+            elapsed += move.seconds
+        }
+        XCTAssertEqual(elapsed, 22, accuracy: 0.01)
+
+        // Nothing left before the end has to stand still: there in one move.
+        let late = WallboardScrollTiming.glide(timeLeft: 2, endHold: 4, remaining: 300)
+        XCTAssertEqual(late.distance, 300)
+    }
+
     func testRotationPreferencesSavedBeforeScrollingStillLoad() throws {
         // What earlier versions saved: no scroll setting.
         let saved = Data(#"{"interval":60,"scope":"Favorites Only","keepScreenAwake":false}"#.utf8)

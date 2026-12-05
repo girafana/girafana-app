@@ -53,6 +53,9 @@ final class AppState {
     /// pause the person chose.
     var isRotationSuspended = false
     var rotationSecondsRemaining: Int = 30
+    /// Counts the turns a rotating wallboard gives its dashboards: one more each time the
+    /// countdown starts over, also when the same dashboard stays up or the remote skips ahead.
+    private(set) var rotationTurn = 0
     private var rotationTask: Task<Void, Never>?
 
     var isLoadingDashboards = false
@@ -1362,6 +1365,7 @@ final class AppState {
         rotationPrefs = updated
         store.saveRotationPreferences(updated)
         rotationSecondsRemaining = interval.rawValue
+        rotationTurn += 1
     }
 
     func startRotation() {
@@ -1372,6 +1376,7 @@ final class AppState {
         isRotating = true
         isRotationPaused = false
         rotationSecondsRemaining = rotationPrefs.interval.rawValue
+        rotationTurn += 1
 
         if activeDashboardUID == nil || !playlist.contains(where: { $0.uid == activeDashboardUID }) {
             let firstUID = playlist[0].uid
@@ -1422,6 +1427,7 @@ final class AppState {
         activeDashboardUID = nextUID
         pendingDashboardUID = nextUID
         rotationSecondsRemaining = rotationPrefs.interval.rawValue
+        rotationTurn += 1
         if nextUID == previousUID {
             refreshNonce += 1
         }

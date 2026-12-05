@@ -299,18 +299,25 @@ extension EnvironmentValues {
 
 public extension View {
     /// On a scroll view: while `isActive`, a dashboard taller than the screen moves down by
-    /// itself so that its end is on screen before the wallboard switches (`secondsLeft`), then
-    /// starts again from the top if the same dashboard stays up. Only on Apple TV, where a
-    /// rotating wallboard has nobody at the remote.
+    /// itself so that its end is on screen before the wallboard switches (`secondsLeft`), and
+    /// starts again from the top with every new `turn`, also when the same dashboard stays up.
+    /// Only on Apple TV, where a rotating wallboard has nobody at the remote.
     @ViewBuilder
     func girafanaWallboardAutoScroll(
         _ mode: WallboardScroll,
         isActive: Bool,
+        turn: Int,
         cycleSeconds: Int,
         secondsLeft: @escaping @MainActor () -> Int
     ) -> some View {
         #if os(tvOS)
-        modifier(TVWallboardAutoScroll(mode: mode, isActive: isActive, cycleSeconds: cycleSeconds, secondsLeft: secondsLeft))
+        modifier(TVWallboardAutoScroll(
+            mode: mode,
+            isActive: isActive,
+            turn: turn,
+            cycleSeconds: cycleSeconds,
+            secondsLeft: secondsLeft
+        ))
         #else
         self
         #endif
@@ -321,6 +328,7 @@ public extension View {
 private struct TVWallboardAutoScroll: ViewModifier {
     let mode: WallboardScroll
     let isActive: Bool
+    let turn: Int
     let cycleSeconds: Int
     let secondsLeft: @MainActor () -> Int
 
@@ -328,18 +336,22 @@ private struct TVWallboardAutoScroll: ViewModifier {
     /// How far the content reaches below the screen, and how tall the screen part is.
     @State private var overflow: CGFloat = 0
     @State private var viewport: CGFloat = 0
+    /// How far down it has moved, and in which turn: a pause keeps its place, a new turn starts
+    /// from the top.
+    @State private var y: CGFloat = 0
+    @State private var shownTurn: Int?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// How long the top and the end each stand still.
-    private static let hold: Double = 4
-    /// Smooth scrolling is a chain of short straight moves, so a dashboard that grows while its
-    /// panels load is still followed to its end.
-    private static let segment: Double = 1
     /// Less than this below the screen isn't worth moving for.
     private static let worthScrolling: CGFloat = 40
 
     private var scrolls: Bool {
         isActive && mode != .off && overflow > Self.worthScrolling
+    }
+
+    private struct Run: Equatable {
+        let scrolls: Bool
+        let turn: Int
     }
 
     func body(content: Content) -> some View {
@@ -354,61 +366,71 @@ private struct TVWallboardAutoScroll: ViewModifier {
                 overflow = new[0]
                 viewport = new[1]
             }
-            .task(id: scrolls) {
+            .task(id: Run(scrolls: scrolls, turn: turn)) {
                 guard scrolls else { return }
                 await run()
             }
     }
 
+    /// One turn, or what's left of it after a pause. It ends when the task does: a new turn, a
+    /// pause, or the dashboard leaving the screen.
     private func run() async {
-        // The first pass has what's left of this dashboard's turn; a dashboard that stays up
-        // (the only one, or paused and resumed) gets whole turns after that.
-        var turn = Double(max(1, secondsLeft()))
-        while !Task.isCancelled {
-            position.scrollTo(edge: .top)
-            // Reduce Motion: no long glide, only the short moves between stops.
-            if mode == .steps || reduceMotion {
-                await stepDown(over: turn)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(max(1, secondsLeft())))
+        func timeLeft() -> Double {
+            let left = clock.now.duration(to: deadline)
+            return max(0, Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18)
+        }
+        let hold = WallboardScrollTiming.hold(turn: Double(max(1, cycleSeconds)))
+        // Reduce Motion: no long glide, only the short moves between stops.
+        let steps = mode == .steps || reduceMotion
+
+        if shownTurn != turn {
+            shownTurn = turn
+            if y > 1 {
+                withAnimation(.easeInOut(duration: WallboardScrollTiming.moveSeconds)) { position.scrollTo(edge: .top) }
+                y = 0
+                guard await sleep(WallboardScrollTiming.moveSeconds) else { return }
             } else {
-                await glideDown(over: turn)
+                position.scrollTo(edge: .top)
+                y = 0
             }
-            guard await sleep(Self.hold) else { return }
-            withAnimation(.easeInOut(duration: 1)) { position.scrollTo(edge: .top) }
-            guard await sleep(1) else { return }
-            turn = Double(max(1, cycleSeconds))
+            // Stepping stands still at the top anyway, before its first move.
+            if !steps {
+                guard await sleep(hold) else { return }
+            }
         }
-    }
 
-    /// Top, a steady move down, end: timed so the end stands still before the turn is over.
-    private func glideDown(over turn: Double) async {
-        let hold = min(Self.hold, turn / 5)
-        guard await sleep(hold) else { return }
-        var timeLeft = max(Self.segment, turn - 2 * hold)
-        var y: CGFloat = 0
-        while !Task.isCancelled, y < overflow - 1 {
-            let step = min(Self.segment, timeLeft)
-            y = min(overflow, y + (overflow - y) * step / timeLeft)
-            withAnimation(.linear(duration: step)) { position.scrollTo(y: y) }
-            guard await sleep(step) else { return }
-            timeLeft = max(Self.segment, timeLeft - step)
-        }
-    }
-
-    /// Stops of most of a screen each, shared evenly over the turn but never shorter than a
-    /// moment to read.
-    private func stepDown(over turn: Double) async {
-        let stride = max(200, viewport * 0.8)
-        var y: CGFloat = 0
-        while !Task.isCancelled, y < overflow - 1 {
-            let stops = (overflow / stride).rounded(.up) + 1
-            guard await sleep(max(Self.hold, turn / stops)) else { return }
-            y = min(overflow, y + stride)
-            withAnimation(.easeInOut(duration: 1)) { position.scrollTo(y: y) }
+        while !Task.isCancelled {
+            let remaining = overflow - y
+            guard remaining > 1 else {
+                // At the end. A panel that still grows puts more below it: look again.
+                guard await sleep(0.5) else { return }
+                continue
+            }
+            if steps {
+                let plan = WallboardScrollTiming.steps(
+                    timeLeft: timeLeft(),
+                    endHold: hold,
+                    remaining: remaining,
+                    viewport: viewport
+                )
+                guard await sleep(plan.dwell) else { return }
+                y = min(overflow, y + plan.stride)
+                withAnimation(.easeInOut(duration: plan.moveSeconds)) { position.scrollTo(y: y) }
+                guard await sleep(plan.moveSeconds) else { return }
+            } else {
+                let move = WallboardScrollTiming.glide(timeLeft: timeLeft(), endHold: hold, remaining: remaining)
+                y = min(overflow, y + move.distance)
+                withAnimation(.linear(duration: move.seconds)) { position.scrollTo(y: y) }
+                guard await sleep(move.seconds) else { return }
+            }
         }
     }
 
     /// False when the task was cancelled meanwhile.
     private func sleep(_ seconds: Double) async -> Bool {
+        guard seconds > 0 else { return !Task.isCancelled }
         do {
             try await Task.sleep(for: .seconds(seconds))
             return true

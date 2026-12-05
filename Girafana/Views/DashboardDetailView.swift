@@ -377,6 +377,7 @@ struct DashboardDetailView: View {
         .girafanaWallboardAutoScroll(
             appState.rotationPrefs.scroll,
             isActive: appState.isRotating && !appState.isRotationPaused && !appState.isRotationSuspended,
+            turn: appState.rotationTurn,
             cycleSeconds: appState.rotationPrefs.interval.rawValue,
             secondsLeft: { appState.rotationSecondsRemaining }
         )
