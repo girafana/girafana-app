@@ -528,6 +528,21 @@ final class GirafanaTests: XCTestCase {
         XCTAssertEqual(moves.last?.end ?? 0, 26, accuracy: 0.001)
     }
 
+    func testTheTVNamesAServerItCantReach() {
+        // No answer from the address at all: the TV says it's the TV that can't get there.
+        for code in [URLError.timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed] {
+            XCTAssertTrue(TVServerError.isUnreachable(URLError(code)), "\(code)")
+            XCTAssertEqual(TVServerError.message(for: URLError(code)), TVServerError.unreachableMessage)
+        }
+        // The TV offline, a certificate it won't take, or an answer from Grafana: as before.
+        for code in [URLError.notConnectedToInternet, .serverCertificateUntrusted, .secureConnectionFailed, .networkConnectionLost] {
+            XCTAssertFalse(TVServerError.isUnreachable(URLError(code)), "\(code)")
+        }
+        let refused = GrafanaError.httpStatus(401, "")
+        XCTAssertFalse(TVServerError.isUnreachable(refused))
+        XCTAssertEqual(TVServerError.message(for: refused), refused.localizedDescription)
+    }
+
     func testRotationPreferencesSavedBeforeScrollingStillLoad() throws {
         // What earlier versions saved: no scroll setting.
         let saved = Data(#"{"interval":60,"scope":"Favorites Only","keepScreenAwake":false}"#.utf8)

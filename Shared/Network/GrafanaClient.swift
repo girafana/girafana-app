@@ -37,6 +37,31 @@ public enum GrafanaError: LocalizedError, Sendable {
     }
 }
 
+/// What the Apple TV says when a request to a server fails. A TV often sits on a network that
+/// can't reach a server the iPhone and Mac reach through a VPN, and the system's "The request
+/// timed out." doesn't tell anyone that the TV is what's cut off.
+public enum TVServerError {
+    public static let unreachableMessage = "Your Apple TV can’t reach this server. Make sure your Apple TV is on the same network or VPN as your other devices."
+
+    /// Whether `error` means no answer came from the address at all: no route to it, nothing
+    /// by that name, or nothing listening. Not a TV that's offline altogether, a refused
+    /// certificate, or an answer Grafana did give.
+    public static func isUnreachable(_ error: Error) -> Bool {
+        let error = error as NSError
+        guard error.domain == NSURLErrorDomain else { return false }
+        return [
+            NSURLErrorTimedOut,
+            NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost,
+            NSURLErrorDNSLookupFailed
+        ].contains(error.code)
+    }
+
+    public static func message(for error: Error) -> String {
+        isUnreachable(error) ? unreachableMessage : error.localizedDescription
+    }
+}
+
 public enum GrafanaAuth: Sendable, Equatable {
     case bearer(String)
     case basic(username: String, password: String)

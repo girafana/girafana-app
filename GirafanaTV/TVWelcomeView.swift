@@ -370,7 +370,7 @@ struct TVServerFormView: View {
         } catch ServerLimitError.freeLimitReached {
             paywallFeature = .unlimitedServers
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = TVServerError.message(for: error)
         }
     }
 }
