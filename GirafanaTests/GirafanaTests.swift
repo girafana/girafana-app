@@ -3969,6 +3969,100 @@ final class GirafanaTests: XCTestCase {
         XCTAssertTrue(loaded.needsRevalidation)
     }
 
+    func testDatasourceRefDecodesPlainStringsAndIntegratesWithRedaction() throws {
+        let json = """
+        {
+          "uid": "legacy-ds",
+          "title": "Legacy Dashboard",
+          "panels": [
+            {
+              "id": 1,
+              "title": "String UID Loki",
+              "type": "table",
+              "datasource": "loki-uid",
+              "targets": [{ "refId": "A", "expr": "{app=\\"api\\"}" }]
+            },
+            {
+              "id": 2,
+              "title": "String Name Prom",
+              "type": "stat",
+              "datasource": "Prometheus",
+              "targets": [{ "refId": "A", "expr": "up" }]
+            },
+            {
+              "id": 3,
+              "title": "String Mixed",
+              "type": "table",
+              "datasource": "-- Mixed --",
+              "targets": [
+                { "refId": "A", "datasource": "Prometheus", "expr": "up" },
+                { "refId": "B", "datasource": "Loki Logs", "expr": "{job=\\"app\\"}" }
+              ]
+            },
+            {
+              "id": 4,
+              "title": "String Template",
+              "type": "table",
+              "datasource": "${ds}",
+              "targets": [{ "refId": "A", "expr": "up" }]
+            },
+            {
+              "id": 5,
+              "title": "Object Prom",
+              "type": "stat",
+              "datasource": { "type": "prometheus", "uid": "prom-uid" },
+              "targets": [{ "refId": "A", "expr": "up" }]
+            },
+            {
+              "id": 6,
+              "title": "Empty String DS",
+              "type": "table",
+              "datasource": "   ",
+              "targets": [{ "refId": "A", "expr": "up" }]
+            }
+          ]
+        }
+        """
+
+        let doc = try JSONDecoder().decode(DashboardDocument.self, from: Data(json.utf8))
+        let panels = try XCTUnwrap(doc.panels)
+        XCTAssertEqual(panels.count, 6)
+        XCTAssertEqual(panels[0].datasource, DatasourceRef(type: nil, uid: "loki-uid"))
+        XCTAssertEqual(panels[1].datasource, DatasourceRef(type: nil, uid: "Prometheus"))
+        XCTAssertEqual(panels[2].datasource, DatasourceRef(type: nil, uid: "-- Mixed --"))
+        XCTAssertEqual(panels[2].targets?[1].datasource, DatasourceRef(type: nil, uid: "Loki Logs"))
+        XCTAssertEqual(panels[3].datasource, DatasourceRef(type: nil, uid: "${ds}"))
+        XCTAssertEqual(panels[4].datasource, DatasourceRef(type: "prometheus", uid: "prom-uid"))
+        XCTAssertEqual(panels[5].datasource, DatasourceRef(type: nil, uid: nil))
+
+        // Verify disk redaction resolves string UIDs and names cleanly and strips Loki/mixed/template/empty.
+        let knownDatasources = [
+            DatasourceInfo(id: 1, uid: "prom-uid", name: "Prometheus", type: "prometheus", isDefault: false),
+            DatasourceInfo(id: 2, uid: "loki-uid", name: "Loki Logs", type: "loki", isDefault: false),
+        ]
+        let statVal: PanelRenderData = .stat([StatItem(id: "1", label: "Up", formattedValue: "1", rawValue: 1, color: .green)])
+        let tableVal: PanelRenderData = .table(columns: ["Line"], rows: [["row"]])
+        let snap = CachedDashboardState(
+            serverID: UUID(),
+            dashboardUID: "legacy-ds",
+            document: doc,
+            panelData: [1: tableVal, 2: statVal, 3: tableVal, 4: tableVal, 5: statVal, 6: tableVal],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date()
+        )
+        let sanitized = snap.sanitizedForDiskPersistence(knownDatasources: knownDatasources)
+        XCTAssertNil(sanitized.panelData[1])
+        XCTAssertEqual(sanitized.panelData[2], statVal)
+        XCTAssertNil(sanitized.panelData[3])
+        XCTAssertNil(sanitized.panelData[4])
+        XCTAssertEqual(sanitized.panelData[5], statVal)
+        XCTAssertNil(sanitized.panelData[6])
+        XCTAssertTrue(sanitized.needsRevalidation)
+    }
+
     @MainActor
     func testRapidServerSwitchesPersistLatestSelectionInOrder() async {
         let suiteName = "app.girafana.tests.switchorder.\(UUID().uuidString)"
