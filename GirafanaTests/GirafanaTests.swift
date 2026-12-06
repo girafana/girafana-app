@@ -1977,6 +1977,236 @@ final class GirafanaTests: XCTestCase {
         XCTAssertEqual(partialChangedSchema.merged, existing)
     }
 
+    func testDashboardRefreshStatePickerChangePartialFailureDoesNotMixSnapshots() throws {
+        let promDS = DatasourceRef(type: "prometheus", uid: "prom")
+        let panel1 = GrafanaPanel(
+            id: 1, title: "CPU", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "cpu{cluster=\"$cluster\"}", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let panel2 = GrafanaPanel(
+            id: 2, title: "Mem", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "mem{cluster=\"$cluster\"}", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let doc = DashboardDocument(
+            uid: "cluster-dash",
+            title: "Cluster",
+            tags: nil,
+            panels: [panel1, panel2],
+            templating: TemplatingSection(list: [
+                TemplateVariable(name: "cluster", label: "Cluster", type: "custom", query: .string("prod,staging"), includeAll: false, allValue: nil, current: nil)
+            ])
+        )
+        let serverID = UUID()
+        let prodCPU: PanelRenderData = .stat([StatItem(id: "1", label: "CPU", formattedValue: "40%", rawValue: 40, color: .green)])
+        let prodMem: PanelRenderData = .stat([StatItem(id: "2", label: "Mem", formattedValue: "60%", rawValue: 60, color: .green)])
+        let stagingCPU: PanelRenderData = .stat([StatItem(id: "1", label: "CPU", formattedValue: "15%", rawValue: 15, color: .green)])
+        let stagingMem: PanelRenderData = .stat([StatItem(id: "2", label: "Mem", formattedValue: "25%", rawValue: 25, color: .green)])
+
+        // 1. Seed cluster=prod via initial cold load.
+        var state = DashboardRefreshState()
+        state.applyColdDocument(doc, variables: ["cluster": "prod"], fetchedAt: Date(), preserveMatchingOptions: false)
+        let initialReq = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        let initialSnap = state.applyQueryResults(
+            [1: prodCPU, 2: prodMem],
+            for: initialReq,
+            panels: [panel1, panel2],
+            serverID: serverID,
+            dashboardUID: "cluster-dash",
+            durationMs: 20
+        )
+        XCTAssertNotNil(initialSnap)
+        XCTAssertEqual(state.displayedInputs?.variables["cluster"], "prod")
+
+        // 2. User picks staging via the picker path (mutates variableValues BEFORE query runs),
+        //    triggerQueryAll passes pendingVariables: nil, and 1 of 2 queries fails.
+        state.selectVariable(name: "cluster", value: "staging")
+        let pickerReq = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        XCTAssertEqual(pickerReq.inputs.variables["cluster"], "staging")
+        let mixedSnap = state.applyQueryResults(
+            [1: stagingCPU, 2: .error("502")],
+            for: pickerReq,
+            panels: [panel1, panel2],
+            serverID: serverID,
+            dashboardUID: "cluster-dash",
+            durationMs: 25
+        )
+        XCTAssertNil(mixedSnap, "Partial failure after variable picker change must not commit a mixed snapshot")
+        XCTAssertTrue(state.backgroundRefreshFailed)
+        XCTAssertEqual(state.panelData[1], prodCPU)
+        XCTAssertEqual(state.panelData[2], prodMem)
+        XCTAssertEqual(state.displayedInputs?.variables["cluster"], "prod")
+        XCTAssertEqual(state.committedSnapshot?.variableValues["cluster"], "prod")
+        XCTAssertEqual(state.committedSnapshot?.panelData[1], prodCPU)
+
+        // 3. Same protection when time-range picker changes and 1 of 2 queries fails.
+        state.selectVariable(name: "cluster", value: "prod")
+        state.selectTimeRange(.h24)
+        let rangeReq = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        let rangeMixed = state.applyQueryResults(
+            [1: stagingCPU, 2: .error("timeout")],
+            for: rangeReq,
+            panels: [panel1, panel2],
+            serverID: serverID,
+            dashboardUID: "cluster-dash",
+            durationMs: 30
+        )
+        XCTAssertNil(rangeMixed)
+        XCTAssertEqual(state.displayedInputs?.timeRange, .h6)
+        XCTAssertEqual(state.panelData[1], prodCPU)
+
+        // 4. Full success under staging updates displayedInputs, panelData, and committed snapshot cleanly.
+        state.selectVariable(name: "cluster", value: "staging")
+        state.selectTimeRange(.h6)
+        let stagingReq = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        let stagingSnap = state.applyQueryResults(
+            [1: stagingCPU, 2: stagingMem],
+            for: stagingReq,
+            panels: [panel1, panel2],
+            serverID: serverID,
+            dashboardUID: "cluster-dash",
+            durationMs: 18
+        )
+        XCTAssertEqual(stagingSnap?.variableValues["cluster"], "staging")
+        XCTAssertEqual(state.displayedInputs?.variables["cluster"], "staging")
+        XCTAssertEqual(state.panelData[1], stagingCPU)
+        XCTAssertEqual(state.panelData[2], stagingMem)
+    }
+
+    func testDashboardRefreshStateVariableOptionsOnChangedLabelEmptyLookupAndEmptyPanels() throws {
+        let promDS = DatasourceRef(type: "prometheus", uid: "prom")
+        let panel = GrafanaPanel(
+            id: 1, title: "CPU", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "up", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let docV1 = DashboardDocument(
+            uid: "var-dash",
+            title: "V1",
+            tags: nil,
+            panels: [panel],
+            templating: TemplatingSection(list: [
+                TemplateVariable(name: "scope", label: "Scope", type: "query", query: .string("label_values(cluster)"), includeAll: true, allValue: ".+", current: nil)
+            ])
+        )
+        let docV2 = DashboardDocument(
+            uid: "var-dash",
+            title: "V2",
+            tags: nil,
+            panels: [panel],
+            templating: TemplatingSection(list: [
+                TemplateVariable(name: "scope", label: "Scope", type: "query", query: .string("label_values(namespace)"), includeAll: true, allValue: ".+", current: nil)
+            ])
+        )
+        let docV3Empty = DashboardDocument(
+            uid: "var-dash",
+            title: "V3 Empty",
+            tags: nil,
+            panels: [],
+            templating: nil
+        )
+        let serverID = UUID()
+        let okData: PanelRenderData = .stat([StatItem(id: "1", label: "CPU", formattedValue: "10%", rawValue: 10, color: .green)])
+
+        // Seed V1 with cluster options.
+        var state = DashboardRefreshState()
+        state.applyColdDocument(docV1, variables: ["scope": ".+"], fetchedAt: Date(), preserveMatchingOptions: false)
+        _ = state.applyVariableOptionsResult(for: docV1, options: ["scope": ["prod", "staging"]], serverID: serverID, dashboardUID: "var-dash")
+        let reqV1 = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        _ = state.applyQueryResults([1: okData], for: reqV1, panels: [panel], serverID: serverID, dashboardUID: "var-dash", durationMs: 10)
+        XCTAssertEqual(state.dynamicVariableOptions, ["scope": ["prod", "staging"]])
+
+        // Case A: Doc V2 changes Loki label cluster -> namespace, and panels finish BEFORE label lookup.
+        // V2 must NOT publish with stale cluster options; once the lookup finishes, namespace options apply.
+        let reqV2 = try XCTUnwrap(state.makeQueryRequest(pendingDocument: docV2, pendingVariables: ["scope": ".+"], pendingDocumentFetchedAt: Date()))
+        let snapV2BeforeLookup = state.applyQueryResults([1: okData], for: reqV2, panels: [panel], serverID: serverID, dashboardUID: "var-dash", durationMs: 12)
+        XCTAssertEqual(state.document, docV2)
+        XCTAssertEqual(state.dynamicVariableOptions, [:])
+        XCTAssertEqual(snapV2BeforeLookup?.dynamicVariableOptions, [:])
+
+        let patchedV2 = state.applyVariableOptionsResult(for: docV2, options: ["scope": ["kube-system", "default"]], serverID: serverID, dashboardUID: "var-dash")
+        XCTAssertEqual(state.dynamicVariableOptions, ["scope": ["kube-system", "default"]])
+        XCTAssertEqual(patchedV2?.dynamicVariableOptions, ["scope": ["kube-system", "default"]])
+
+        // Case B: Refresh back to docV1 where label lookup fails/returns empty BEFORE panels finish.
+        // Old namespace options must NOT survive.
+        _ = state.applyVariableOptionsResult(for: docV1, options: [:], serverID: serverID, dashboardUID: "var-dash")
+        let reqV1Again = try XCTUnwrap(state.makeQueryRequest(pendingDocument: docV1, pendingVariables: ["scope": ".+"], pendingDocumentFetchedAt: Date()))
+        let snapV1EmptyLookup = state.applyQueryResults([1: okData], for: reqV1Again, panels: [panel], serverID: serverID, dashboardUID: "var-dash", durationMs: 12)
+        XCTAssertEqual(state.dynamicVariableOptions, [:])
+        XCTAssertEqual(snapV1EmptyLookup?.dynamicVariableOptions, [:])
+
+        // Case B2: Same document where a subsequent label lookup returns empty clears existing options.
+        _ = state.applyVariableOptionsResult(for: docV1, options: ["scope": ["prod"]], serverID: serverID, dashboardUID: "var-dash")
+        XCTAssertEqual(state.dynamicVariableOptions, ["scope": ["prod"]])
+        let clearedSnap = state.applyVariableOptionsResult(for: docV1, options: [:], serverID: serverID, dashboardUID: "var-dash")
+        XCTAssertEqual(state.dynamicVariableOptions, [:])
+        XCTAssertEqual(clearedSnap?.dynamicVariableOptions, [:])
+
+        // Case C: Document refresh to zero panels must clear old panelData and old options.
+        let reqV3 = try XCTUnwrap(state.makeQueryRequest(pendingDocument: docV3Empty, pendingVariables: [:], pendingDocumentFetchedAt: Date()))
+        let snapV3 = state.applyEmptyPanelsRefresh(request: reqV3, serverID: serverID, dashboardUID: "var-dash")
+        XCTAssertTrue(state.panelData.isEmpty)
+        XCTAssertTrue(snapV3.panelData.isEmpty)
+        XCTAssertTrue(state.dynamicVariableOptions.isEmpty)
+    }
+
+    func testTargetedDefaultLokiUIDUpdateDoesNotOverwriteEditsOrResurrectDeletedServer() {
+        let suiteName = "app.girafana.tests.lokidiscovery.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let serverID = UUID()
+        let initial = ServerProfile(id: serverID, name: "Prod", baseURL: "https://old.example.com", defaultLokiUID: nil)
+        credStore.upsertServer(initial, token: "glsa_1", makeActive: true)
+
+        // User edits URL before Loki discovery persists: targeted update must keep the new URL.
+        var edited = initial
+        edited.baseURL = "https://new.example.com"
+        credStore.upsertServer(edited, token: nil, makeActive: false)
+        XCTAssertTrue(credStore.updateDefaultLokiUIDIfUnset("loki-uid", for: serverID))
+        let stored = credStore.server(id: serverID)
+        XCTAssertEqual(stored?.baseURL, "https://new.example.com")
+        XCTAssertEqual(stored?.defaultLokiUID, "loki-uid")
+
+        // Second call does not overwrite an already-populated defaultLokiUID.
+        XCTAssertFalse(credStore.updateDefaultLokiUIDIfUnset("loki-other", for: serverID))
+        XCTAssertEqual(credStore.server(id: serverID)?.defaultLokiUID, "loki-uid")
+
+        // Deleting the server prevents targeted update from resurrecting it or setting activeServerID.
+        credStore.removeServer(id: serverID)
+        XCTAssertTrue(credStore.loadServers().isEmpty)
+        XCTAssertFalse(credStore.updateDefaultLokiUIDIfUnset("loki-uid", for: serverID))
+        XCTAssertTrue(credStore.loadServers().isEmpty)
+        XCTAssertNil(credStore.loadActiveServerID())
+    }
+
+    func testPanelBatchCoalescerStopsDeliveryAfterCancel() async {
+        final class DeliveryRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var batches: [[Int: PanelRenderData]] = []
+            func append(_ batch: [Int: PanelRenderData]) { lock.withLock { batches.append(batch) } }
+            func snapshot() -> [[Int: PanelRenderData]] { lock.withLock { batches } }
+        }
+        let recorder = DeliveryRecorder()
+        let coalescer = PanelBatchCoalescer { batch in
+            recorder.append(batch)
+        }
+
+        // First batch delivers immediately; second batch is buffered for 90ms.
+        await coalescer.enqueue([1: .empty])
+        await coalescer.enqueue([2: .empty])
+        // Cancel before the 90ms window elapses and attempt another enqueue.
+        await coalescer.cancel()
+        await coalescer.enqueue([3: .empty])
+        try? await Task.sleep(for: .milliseconds(130))
+
+        let delivered = recorder.snapshot()
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.first, [1: .empty])
+    }
+
     @MainActor
     func testServerConnectionChangeInvalidatesRevisionAndInMemoryCache() {
         let suiteName = "app.girafana.tests.inmemrev.\(UUID().uuidString)"

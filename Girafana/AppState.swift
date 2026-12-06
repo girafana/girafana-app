@@ -1328,11 +1328,31 @@ final class AppState {
         }
     }
 
+    private nonisolated static func fetchCatalog(
+        client: GrafanaClient
+    ) async throws -> (
+        dashboards: [DashboardSummary],
+        datasources: [DatasourceInfo],
+        prometheusUIDs: [String],
+        defaultLokiUID: String?
+    ) {
+        async let fetchedDashboards = client.listDashboards()
+        async let fetchedDatasources = client.listDatasources()
+        let (dashes, sources) = try await (fetchedDashboards, fetchedDatasources)
+        let sorted = dashes.sorted {
+            $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+        }
+        let promUIDs = sources.filter { $0.type == "prometheus" }.map(\.uid)
+        let lokiUID = sources.first(where: { $0.type == "loki" })?.uid
+        return (sorted, sources, promUIDs, lokiUID)
+    }
+
     func refreshAll() async {
         guard isConfigured, let targetServerID = activeServerID else { return }
         activeRefreshTask?.cancel()
         activeRefreshGeneration += 1
         let generation = activeRefreshGeneration
+        let expectedRevision = connectionRevision(for: targetServerID)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -1344,30 +1364,19 @@ final class AppState {
             }
             do {
                 let client = try await self.makeClientAsync(for: targetServerID)
-                guard !Task.isCancelled, self.activeServerID == targetServerID else { return }
-
-                // Fetch, sort, and derive datasource indices off `@MainActor`.
-                let fetched = try await Task.detached(priority: .userInitiated) { () async throws -> (
-                    dashboards: [DashboardSummary],
-                    datasources: [DatasourceInfo],
-                    prometheusUIDs: [String],
-                    defaultLokiUID: String?
-                ) in
-                    async let fetchedDashboards = client.listDashboards()
-                    async let fetchedDatasources = client.listDatasources()
-                    let (dashes, sources) = try await (fetchedDashboards, fetchedDatasources)
-                    let sorted = dashes.sorted {
-                        $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
-                    }
-                    let promUIDs = sources.filter { $0.type == "prometheus" }.map(\.uid)
-                    let lokiUID = sources.first(where: { $0.type == "loki" })?.uid
-                    return (sorted, sources, promUIDs, lokiUID)
-                }.value
-
-                // Guard against server switch or newer refresh completing while this request was in flight
                 guard !Task.isCancelled,
                       self.activeServerID == targetServerID,
-                      self.activeRefreshGeneration == generation
+                      self.connectionRevision(for: targetServerID) == expectedRevision
+                else { return }
+
+                // Fetch, sort, and derive datasource indices off `@MainActor` with structured cancellation.
+                let fetched = try await Self.fetchCatalog(client: client)
+
+                // Guard against server switch, connection edit, or newer refresh while in flight.
+                guard !Task.isCancelled,
+                      self.activeServerID == targetServerID,
+                      self.activeRefreshGeneration == generation,
+                      self.connectionRevision(for: targetServerID) == expectedRevision
                 else { return }
 
                 if self.dashboards != fetched.dashboards {
@@ -1378,17 +1387,13 @@ final class AppState {
                     self.datasources = fetched.datasources
                 }
                 self.cachedPrometheusUIDsByServer[targetServerID] = fetched.prometheusUIDs
-                if var current = self.activeServer, current.defaultLokiUID == nil,
-                   let loki = fetched.defaultLokiUID
+                if let loki = fetched.defaultLokiUID,
+                   let idx = self.servers.firstIndex(where: { $0.id == targetServerID }),
+                   self.servers[idx].defaultLokiUID == nil,
+                   self.connectionRevision(for: targetServerID) == expectedRevision
                 {
-                    current.defaultLokiUID = loki
-                    let updated = current
-                    let storeRef = self.store
-                    Task.detached(priority: .utility) {
-                        storeRef.upsertServer(updated, makeActive: false)
-                    }
-                    if let idx = self.servers.firstIndex(where: { $0.id == updated.id }) {
-                        self.servers[idx] = updated
+                    if self.store.updateDefaultLokiUIDIfUnset(loki, for: targetServerID) {
+                        self.servers[idx].defaultLokiUID = loki
                     }
                 }
                 self.lastError = nil
