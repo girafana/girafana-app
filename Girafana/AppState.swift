@@ -114,8 +114,14 @@ final class AppState {
     @ObservationIgnored private var dashboardCacheOrder: [String] = []
     @ObservationIgnored private var serverCatalogCache: [UUID: CachedServerCatalog] = [:]
     @ObservationIgnored private var liveCatalogRevisionByServer: [UUID: Int] = [:]
+    private struct CredentialCheckToken: Equatable {
+        let epoch: Int
+        let serverToken: Int
+    }
+
     @ObservationIgnored private var verifiedConnectionHashByServer: [UUID: String] = [:]
-    @ObservationIgnored private var credentialCheckToken: Int = 0
+    @ObservationIgnored private var credentialCheckTokenByServer: [UUID: Int] = [:]
+    @ObservationIgnored private var globalCredentialCheckEpoch: Int = 0
     @ObservationIgnored private var cacheHydrationTask: Task<Void, Never>?
     private static let maxCachedDashboards = 10
 
@@ -451,13 +457,23 @@ final class AppState {
         await task.value
     }
 
-    private func nextCredentialCheckToken() -> Int {
-        credentialCheckToken += 1
-        return credentialCheckToken
+    private func nextCredentialCheckToken(for serverID: UUID) -> CredentialCheckToken {
+        let next = (credentialCheckTokenByServer[serverID] ?? 0) + 1
+        credentialCheckTokenByServer[serverID] = next
+        return CredentialCheckToken(epoch: globalCredentialCheckEpoch, serverToken: next)
     }
 
-    private func invalidateInFlightCredentialChecks() {
-        credentialCheckToken += 1
+    private func isCurrentCredentialCheckToken(_ token: CredentialCheckToken, for serverID: UUID) -> Bool {
+        token.epoch == globalCredentialCheckEpoch && credentialCheckTokenByServer[serverID] == token.serverToken
+    }
+
+    private func invalidateInFlightCredentialChecks(for serverID: UUID? = nil) {
+        if let serverID {
+            credentialCheckTokenByServer[serverID] = (credentialCheckTokenByServer[serverID] ?? 0) + 1
+        } else {
+            globalCredentialCheckEpoch += 1
+            credentialCheckTokenByServer.removeAll()
+        }
     }
 
     /// Re-checks the active server's Keychain token and custom proxy headers off `@MainActor`.
@@ -469,11 +485,11 @@ final class AppState {
         let previousHash = verifiedConnectionHashByServer[targetID]
         let hadToken = hasToken
         let revisionBefore = connectionRevision(for: targetID)
-        let checkToken = nextCredentialCheckToken()
+        let checkToken = nextCredentialCheckToken(for: targetID)
 
         let verified = await credentialVerifier(active, store)
         guard activeServerID == targetID,
-              credentialCheckToken == checkToken,
+              isCurrentCredentialCheckToken(checkToken, for: targetID),
               connectionRevision(for: targetID) == revisionBefore,
               verifiedConnectionHashByServer[targetID] == previousHash,
               servers.contains(where: { $0.id == targetID })
@@ -495,15 +511,18 @@ final class AppState {
                 refreshNonce += 1
                 await refreshAll()
             }
-        } else if hadToken || previousHash != nil {
+        } else {
             verifiedConnectionHashByServer.removeValue(forKey: targetID)
-            hasToken = false
+            invalidateInFlightCredentialChecks(for: targetID)
             clearDashboardCache(for: targetID)
-            hasLiveDashboards = false
-            dashboards = []
-            datasources = []
-            dashboardsUpdatedAt = nil
-            refreshNonce += 1
+            if hadToken || previousHash != nil {
+                hasToken = false
+                hasLiveDashboards = false
+                dashboards = []
+                datasources = []
+                dashboardsUpdatedAt = nil
+                refreshNonce += 1
+            }
         }
     }
 
@@ -709,6 +728,7 @@ final class AppState {
         let targetServerID = serverID ?? activeServerID
         let revisionBefore = connectionRevision(for: targetServerID)
         let connHash: String
+        var inactiveCheckToken: CredentialCheckToken?
 
         if let targetServerID,
            targetServerID != activeServerID,
@@ -716,17 +736,20 @@ final class AppState {
            !profile.isDemo
         {
             let previousHash = verifiedConnectionHashByServer[targetServerID]
+            let checkToken = nextCredentialCheckToken(for: targetServerID)
             let verified = await credentialVerifier(profile, store)
-            guard connectionRevision(for: targetServerID) == revisionBefore,
+            guard isCurrentCredentialCheckToken(checkToken, for: targetServerID),
+                  connectionRevision(for: targetServerID) == revisionBefore,
                   servers.contains(where: { $0.id == targetServerID })
             else {
                 return nil
             }
             guard verified.hasCredentials, let verifiedHash = verified.connectionHash else {
+                // Missing credentials always invalidate pending checks & bump revision even when
+                // `previousHash` was nil (cold launch) so an earlier suspended check cannot restore it.
                 verifiedConnectionHashByServer.removeValue(forKey: targetServerID)
-                if previousHash != nil {
-                    clearDashboardCache(for: targetServerID)
-                }
+                invalidateInFlightCredentialChecks(for: targetServerID)
+                clearDashboardCache(for: targetServerID)
                 return nil
             }
             if let previousHash, previousHash != verifiedHash {
@@ -735,6 +758,7 @@ final class AppState {
                 return nil
             }
             verifiedConnectionHashByServer[targetServerID] = verifiedHash
+            inactiveCheckToken = checkToken
             connHash = verifiedHash
         } else if let existingHash = resolvedConnectionHash(for: targetServerID) {
             connHash = existingHash
@@ -754,6 +778,11 @@ final class AppState {
             connectionHash: connHash
         )
         guard let diskHit else { return nil }
+        if let targetServerID, let inactiveCheckToken,
+           !isCurrentCredentialCheckToken(inactiveCheckToken, for: targetServerID)
+        {
+            return nil
+        }
         guard connectionRevision(for: targetServerID) == revisionBefore,
               resolvedConnectionHash(for: targetServerID) == connHash
         else {
@@ -766,12 +795,19 @@ final class AppState {
         return diskHit
     }
 
-    func cacheDashboard(_ snapshot: CachedDashboardState, expectedRevision: Int? = nil) {
+    func cacheDashboard(
+        _ snapshot: CachedDashboardState,
+        expectedRevision: Int? = nil,
+        expectedConnectionHash: String? = nil
+    ) {
         let targetServerID = snapshot.serverID ?? activeServerID
         if let expectedRevision, connectionRevision(for: targetServerID) != expectedRevision {
             return
         }
         guard let connHash = resolvedConnectionHash(for: targetServerID) else { return }
+        if let expectedConnectionHash, connHash != expectedConnectionHash {
+            return
+        }
         var stamped = snapshot
         stamped.connectionHash = connHash
         storeInMemoryDashboardCache(stamped, connectionHash: connHash)
@@ -798,9 +834,13 @@ final class AppState {
         serverID: UUID,
         dashboards: [DashboardSummary],
         datasources: [DatasourceInfo],
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        expectedConnectionHash: String? = nil
     ) {
         guard let connHash = resolvedConnectionHash(for: serverID) else { return }
+        if let expectedConnectionHash, connHash != expectedConnectionHash {
+            return
+        }
         let revision = connectionRevision(for: serverID)
         liveCatalogRevisionByServer[serverID] = revision
         let catalog = CachedServerCatalog(
@@ -1075,16 +1115,20 @@ final class AppState {
         return try GrafanaClient.fromStore(store, serverID: targetID)
     }
 
-    func makeClientAsync(for serverID: UUID? = nil) async throws -> GrafanaClient {
+    func makeClientWithHashAsync(for serverID: UUID? = nil) async throws -> AuthenticatedGrafanaClient {
         let targetID = serverID ?? activeServerID
         let profile = targetID.flatMap { id in servers.first(where: { $0.id == id }) }
         let storeRef = store
         return try await Task.detached(priority: .userInitiated) {
             if let profile {
-                return try GrafanaClient.fromProfile(profile, store: storeRef)
+                return try GrafanaClient.authenticatedFromProfile(profile, store: storeRef)
             }
-            return try GrafanaClient.fromStore(storeRef, serverID: targetID)
+            return try GrafanaClient.authenticatedFromStore(storeRef, serverID: targetID)
         }.value
+    }
+
+    func makeClientAsync(for serverID: UUID? = nil) async throws -> GrafanaClient {
+        try await makeClientWithHashAsync(for: serverID).client
     }
 
     func serverName(for serverID: UUID?) -> String? {
@@ -1511,7 +1555,7 @@ final class AppState {
         let target: ServerProfile
         let removingDemo: Bool
         let previousConnectionHash: String?
-        let checkToken: Int
+        let checkToken: CredentialCheckToken
         let revisionBefore: Int
     }
 
@@ -1553,7 +1597,7 @@ final class AppState {
             previousRealServerIDBeforeDemo = nil
         }
 
-        let checkToken = nextCredentialCheckToken()
+        let checkToken = nextCredentialCheckToken(for: serverID)
         let revisionBefore = connectionRevision(for: serverID)
         let previousConnectionHash = verifiedConnectionHashByServer[serverID]
         activeServerID = serverID
@@ -1608,7 +1652,7 @@ final class AppState {
         }
 
         guard activeServerID == serverID,
-              credentialCheckToken == pending.checkToken,
+              isCurrentCredentialCheckToken(pending.checkToken, for: serverID),
               connectionRevision(for: serverID) == pending.revisionBefore,
               servers.contains(where: { $0.id == serverID })
         else { return }
@@ -1632,10 +1676,9 @@ final class AppState {
             }
         } else {
             verifiedConnectionHashByServer.removeValue(forKey: serverID)
+            invalidateInFlightCredentialChecks(for: serverID)
             hasToken = false
-            if previousHash != nil {
-                clearDashboardCache(for: serverID)
-            }
+            clearDashboardCache(for: serverID)
             dashboards = []
             datasources = []
             dashboardsUpdatedAt = nil
@@ -1814,12 +1857,21 @@ final class AppState {
                 }
             }
             do {
-                let client = try await self.makeClientAsync(for: targetServerID)
+                let authenticated = try await self.makeClientWithHashAsync(for: targetServerID)
+                let client = authenticated.client
+                let clientHash = authenticated.connectionHash
                 guard !Task.isCancelled,
                       self.activeServerID == targetServerID,
-                      self.connectionRevision(for: targetServerID) == expectedRevision,
-                      self.resolvedConnectionHash(for: targetServerID) == expectedHash
+                      self.connectionRevision(for: targetServerID) == expectedRevision
                 else { return }
+                guard clientHash == expectedHash,
+                      self.resolvedConnectionHash(for: targetServerID) == clientHash
+                else {
+                    // Keychain credentials rotated between AppState verification and client creation:
+                    // never run or cache under a mismatched hash; reconcile credentials instead.
+                    Task { await self.refreshActiveServerConnectionHashIfNeeded() }
+                    return
+                }
 
                 // Fetch, sort, and derive datasource indices off `@MainActor` with structured cancellation.
                 let fetched = try await Self.fetchCatalog(client: client)
@@ -1829,7 +1881,7 @@ final class AppState {
                       self.activeServerID == targetServerID,
                       self.activeRefreshGeneration == generation,
                       self.connectionRevision(for: targetServerID) == expectedRevision,
-                      self.resolvedConnectionHash(for: targetServerID) == expectedHash
+                      self.resolvedConnectionHash(for: targetServerID) == clientHash
                 else { return }
 
                 let now = Date()
@@ -1846,7 +1898,8 @@ final class AppState {
                     serverID: targetServerID,
                     dashboards: fetched.dashboards,
                     datasources: fetched.datasources,
-                    updatedAt: now
+                    updatedAt: now,
+                    expectedConnectionHash: clientHash
                 )
                 self.cachedPrometheusUIDsByServer[targetServerID] = fetched.prometheusUIDs
                 if let loki = fetched.defaultLokiUID,

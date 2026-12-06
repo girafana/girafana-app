@@ -2161,7 +2161,7 @@ final class GirafanaTests: XCTestCase {
                     name: "query",
                     label: "Search",
                     type: "textbox",
-                    query: nil,
+                    query: .string("secret-textbox-query-default"),
                     includeAll: nil,
                     allValue: nil,
                     current: VariableCurrent(text: .string("secret-textbox-default"), value: .string("secret-textbox-default"))
@@ -2200,10 +2200,11 @@ final class GirafanaTests: XCTestCase {
         XCTAssertFalse(rawText.contains("glsa_secret_log_token"))
         XCTAssertFalse(rawText.contains("secret-search-filter"))
         XCTAssertFalse(rawText.contains("secret-textbox-default"))
+        XCTAssertFalse(rawText.contains("secret-textbox-query-default"))
 
         // Decoded snapshot retains non-log panels, custom variables, and documentFetchedAt, while
         // stripping raw log payloads (flagging needsRevalidation) and redacting textbox values in
-        // both variableValues and document.templating.list[].current.
+        // variableValues, document.templating.list[].current, and document.templating.list[].query.
         let loaded = await store.loadDashboard(uid: "ops", serverID: serverID, connectionHash: "h-sec")
         let decoded = try XCTUnwrap(loaded)
         XCTAssertNotNil(decoded.panelData[1])
@@ -2213,7 +2214,24 @@ final class GirafanaTests: XCTestCase {
         XCTAssertEqual(decoded.variableValues["query"], "")
         let textboxVar = decoded.document.templating?.list?.first(where: { $0.name == "query" })
         XCTAssertNil(textboxVar?.current)
+        XCTAssertNil(textboxVar?.query)
         XCTAssertEqual(decoded.documentFetchedAt, Date(timeIntervalSince1970: 1_699_999_000))
+
+        // Reopening a redacted snapshot must require a live document refetch without preserving
+        // redacted empty textbox variables.
+        let rehydratedState = DashboardRefreshState(initialSnapshot: decoded)
+        let revalDecision = rehydratedState.evaluateFreshness(
+            savedTimeRange: .h6,
+            cachedTimeRange: decoded.timeRange,
+            forceRefetch: false,
+            isRotating: false,
+            cacheFreshnessInterval: 30,
+            documentRefreshInterval: 600,
+            now: decoded.updatedAt.addingTimeInterval(5)
+        )
+        XCTAssertFalse(revalDecision.isFresh)
+        XCTAssertTrue(revalDecision.needsDocumentFetch)
+        XCTAssertFalse(revalDecision.preserveUserVariables)
 
         // Redacting ONLY a textbox (with zero log panels) must still set needsRevalidation = true.
         let textboxOnlySnapshot = CachedDashboardState(
@@ -2433,6 +2451,244 @@ final class GirafanaTests: XCTestCase {
         await store.drain()
         let burstLoaded = await store.loadDashboard(uid: "burst", serverID: serverID, connectionHash: "h1")
         XCTAssertEqual(burstLoaded?.document.title, "Version 40")
+    }
+
+    @MainActor
+    func testFIFOQueueCoalescingRecencyAndReadBarrierProtection() async {
+        let tempDir1 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-coalesce-1-\(UUID().uuidString)", isDirectory: true)
+        let tempDir2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-coalesce-2-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempDir1)
+            try? FileManager.default.removeItem(at: tempDir2)
+        }
+
+        let serverID = UUID()
+        func makeSnap(uid: String, title: String) -> CachedDashboardState {
+            CachedDashboardState(
+                serverID: serverID,
+                dashboardUID: uid,
+                document: DashboardDocument(uid: uid, title: title, tags: nil, panels: nil, templating: nil),
+                panelData: [1: .empty],
+                variableValues: [:],
+                dynamicVariableOptions: [:],
+                timeRange: .h6,
+                loadDurationMs: 10,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        }
+
+        // 1. Cap = 2 with sequence A1, B1, A2, C1: A2 moves to tail so C1 evicts B1, keeping A2 & C1.
+        let gate1 = AlertTestGate<Void>()
+        let store1 = DashboardCacheStore(
+            directory: tempDir1,
+            maxDiskDashboards: 20,
+            maxPendingSaves: 2,
+            startGate: { await gate1.pause() }
+        )
+        await gate1.waitUntilPaused()
+        store1.enqueueSaveDashboard(makeSnap(uid: "A", title: "A1"), connectionHash: "h1")
+        store1.enqueueSaveDashboard(makeSnap(uid: "B", title: "B1"), connectionHash: "h1")
+        store1.enqueueSaveDashboard(makeSnap(uid: "A", title: "A2"), connectionHash: "h1")
+        store1.enqueueSaveDashboard(makeSnap(uid: "C", title: "C1"), connectionHash: "h1")
+        gate1.resume(returning: ())
+        await store1.drain()
+
+        let loadedA = await store1.loadDashboard(uid: "A", serverID: serverID, connectionHash: "h1")
+        let loadedB = await store1.loadDashboard(uid: "B", serverID: serverID, connectionHash: "h1")
+        let loadedC = await store1.loadDashboard(uid: "C", serverID: serverID, connectionHash: "h1")
+        XCTAssertEqual(loadedA?.document.title, "A2")
+        XCTAssertNil(loadedB)
+        XCTAssertEqual(loadedC?.document.title, "C1")
+
+        // 2. A save sitting in front of a queued read must NEVER be evicted by tail saves exceeding cap.
+        let gate2 = AlertTestGate<Void>()
+        let store2 = DashboardCacheStore(
+            directory: tempDir2,
+            maxDiskDashboards: 20,
+            maxPendingSaves: 2,
+            startGate: { await gate2.pause() }
+        )
+        await gate2.waitUntilPaused()
+        store2.enqueueSaveDashboard(makeSnap(uid: "A", title: "BeforeRead"), connectionHash: "h1")
+        let queuedRead = Task {
+            await store2.loadDashboard(uid: "A", serverID: serverID, connectionHash: "h1")
+        }
+        await Task.yield()
+        store2.enqueueSaveDashboard(makeSnap(uid: "B", title: "B1"), connectionHash: "h1")
+        store2.enqueueSaveDashboard(makeSnap(uid: "C", title: "C1"), connectionHash: "h1")
+        store2.enqueueSaveDashboard(makeSnap(uid: "D", title: "D1"), connectionHash: "h1")
+        gate2.resume(returning: ())
+
+        let readResult = await queuedRead.value
+        XCTAssertEqual(readResult?.document.title, "BeforeRead")
+    }
+
+    @MainActor
+    func testCacheWriteRejectsMismatchedClientConnectionHash() async throws {
+        let suiteName = "app.girafana.tests.clienthash.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-clienthash-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let server = ServerProfile(name: "Prod", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(server, token: "glsa_token_A", makeActive: true)
+
+        let state = AppState(store: credStore, cacheStore: diskStore)
+        let hashA = try XCTUnwrap(state.resolvedConnectionHash(for: server.id))
+        let rev = state.connectionRevision(for: server.id)
+
+        // Simulate Keychain rotating from token A to token B before makeClientWithHashAsync runs.
+        credStore.saveToken("glsa_token_B", for: server.id)
+        let authClient = try await state.makeClientWithHashAsync(for: server.id)
+        XCTAssertNotEqual(authClient.connectionHash, hashA)
+
+        // Attempt to cache response built from client B while AppState still holds verified hash A:
+        // must be rejected so B's data is never stored under A's key.
+        let snapFromB = CachedDashboardState(
+            serverID: server.id,
+            dashboardUID: "from-b",
+            document: DashboardDocument(uid: "from-b", title: "From B", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date()
+        )
+        state.cacheDashboard(snapFromB, expectedRevision: rev, expectedConnectionHash: authClient.connectionHash)
+        XCTAssertNil(state.cachedDashboard(for: "from-b", serverID: server.id))
+        await diskStore.drain()
+        let diskUnderA = await diskStore.loadDashboard(uid: "from-b", serverID: server.id, connectionHash: hashA)
+        XCTAssertNil(diskUnderA)
+    }
+
+    @MainActor
+    func testOutOfOrderInactiveCredentialCheckCannotRestoreRevokedCache() async {
+        let suiteName = "app.girafana.tests.inactiveorder.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-inactiveorder-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let serverA = ServerProfile(name: "A", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        let serverB = ServerProfile(name: "B", baseURL: "https://b.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(serverA, token: "glsa_a", makeActive: true)
+        credStore.upsertServer(serverB, token: "glsa_b", makeActive: false)
+
+        let hashB = ServerProfile.effectiveConnectionHash(profile: serverB, token: "glsa_b", customHeaders: [])
+        let snapB = CachedDashboardState(
+            serverID: serverB.id,
+            dashboardUID: "b-dash",
+            document: DashboardDocument(uid: "b-dash", title: "Secret B", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date(),
+            connectionHash: hashB
+        )
+        await diskStore.saveDashboard(snapB, connectionHash: hashB)
+
+        // Cold launch: serverB has previousHash == nil.
+        // Call 1 (Check A) suspends with valid credentials; Call 2 (Check B) finishes first with revoked credentials.
+        final class CallCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            func next() -> Int { lock.withLock { count += 1; return count } }
+        }
+        let counter = CallCounter()
+        let gateA = AlertTestGate<VerifiedServerCredentials>()
+        let state = AppState(store: credStore, cacheStore: diskStore) { profile, store in
+            if profile.id == serverB.id {
+                let n = counter.next()
+                if n == 1 {
+                    return await gateA.pause()
+                }
+                return VerifiedServerCredentials(hasCredentials: false, connectionHash: nil)
+            }
+            return await AppState.defaultCredentialVerifier(for: profile, store: store)
+        }
+
+        let checkA = Task {
+            await state.loadCachedDashboard(for: "b-dash", serverID: serverB.id)
+        }
+        await gateA.waitUntilPaused()
+
+        // Check B runs after revocation and completes before Check A resumes.
+        let resultB = await state.loadCachedDashboard(for: "b-dash", serverID: serverB.id)
+        XCTAssertNil(resultB)
+
+        // Check A now resumes returning stale valid credentials: must be dropped by per-server token & revision.
+        gateA.resume(returning: VerifiedServerCredentials(hasCredentials: true, connectionHash: hashB))
+        let resultA = await checkA.value
+        XCTAssertNil(resultA)
+        XCTAssertNil(state.resolvedConnectionHash(for: serverB.id))
+    }
+
+    func testFreshSnapshotReuseDetectsIncompleteVariableOptions() throws {
+        let promDS = DatasourceRef(type: "prometheus", uid: "prom")
+        let panel = GrafanaPanel(
+            id: 1, title: "CPU", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "up", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let doc = DashboardDocument(
+            uid: "opts-restart",
+            title: "Opts Restart",
+            tags: nil,
+            panels: [panel],
+            templating: TemplatingSection(list: [
+                TemplateVariable(name: "env", label: "Env", type: "query", query: .string("label_values(cluster)"), includeAll: true, allValue: ".+", current: nil)
+            ])
+        )
+        let serverID = UUID()
+        let okData: PanelRenderData = .stat([StatItem(id: "1", label: "CPU", formattedValue: "10%", rawValue: 10, color: .green)])
+
+        // Cold load commits panel data before Loki variable options lookup completes (e.g. cancelled on swipe-away).
+        var initialState = DashboardRefreshState()
+        initialState.applyColdDocument(doc, variables: ["env": ".+"], fetchedAt: Date(), preserveMatchingOptions: false)
+        let req = try XCTUnwrap(initialState.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        let committed = try XCTUnwrap(initialState.applyQueryResults(
+            [1: okData],
+            for: req,
+            panels: [panel],
+            serverID: serverID,
+            dashboardUID: "opts-restart",
+            durationMs: 12
+        ))
+        XCTAssertFalse(committed.variableOptionsLoaded)
+
+        // Reopening within the 30s freshness window is still fresh for panels, but signals options restart.
+        var reopened = DashboardRefreshState(initialSnapshot: committed)
+        let decision = reopened.evaluateFreshness(
+            savedTimeRange: .h6,
+            cachedTimeRange: committed.timeRange,
+            forceRefetch: false,
+            isRotating: false,
+            cacheFreshnessInterval: 30,
+            documentRefreshInterval: 600,
+            now: committed.updatedAt.addingTimeInterval(5)
+        )
+        XCTAssertTrue(decision.isFresh)
+        XCTAssertTrue(reopened.needsVariableOptionsRestart)
+
+        // Once restarted lookup completes, snapshot marks variableOptionsLoaded = true.
+        let patched = try XCTUnwrap(reopened.applyVariableOptionsResult(
+            for: doc,
+            options: ["env": ["prod", "staging"]],
+            serverID: serverID,
+            dashboardUID: "opts-restart"
+        ))
+        XCTAssertTrue(patched.variableOptionsLoaded)
+        XCTAssertFalse(reopened.needsVariableOptionsRestart)
     }
 
     @MainActor

@@ -88,9 +88,13 @@ public struct CachedDashboardState: Codable, Sendable {
     /// Effective credential+endpoint hash under which this snapshot was captured.
     public var connectionHash: String?
     /// True when sensitive payloads (raw Loki logs or textbox variable values/defaults) were
-    /// stripped before disk persistence, signaling the view to revalidate immediately instead of
-    /// skipping within the short freshness window.
+    /// stripped before disk persistence, signaling the view to fetch the live document and
+    /// revalidate immediately instead of skipping within the short freshness window.
     public var needsRevalidation: Bool
+    /// True once Loki variable dropdown options have finished loading for `document` (or when
+    /// `document` has no Loki template variables). If `false`, reusing a fresh snapshot restarts
+    /// the options lookup in the background instead of leaving dropdowns missing.
+    public var variableOptionsLoaded: Bool
 
     public init(
         serverID: UUID?,
@@ -104,7 +108,8 @@ public struct CachedDashboardState: Codable, Sendable {
         updatedAt: Date,
         documentFetchedAt: Date? = nil,
         connectionHash: String? = nil,
-        needsRevalidation: Bool = false
+        needsRevalidation: Bool = false,
+        variableOptionsLoaded: Bool = true
     ) {
         self.serverID = serverID
         self.dashboardUID = dashboardUID
@@ -118,12 +123,13 @@ public struct CachedDashboardState: Codable, Sendable {
         self.documentFetchedAt = documentFetchedAt ?? updatedAt
         self.connectionHash = connectionHash
         self.needsRevalidation = needsRevalidation
+        self.variableOptionsLoaded = variableOptionsLoaded
     }
 
     private enum CodingKeys: String, CodingKey {
         case serverID, dashboardUID, document, panelData, variableValues
         case dynamicVariableOptions, timeRange, loadDurationMs, updatedAt
-        case documentFetchedAt, connectionHash, needsRevalidation
+        case documentFetchedAt, connectionHash, needsRevalidation, variableOptionsLoaded
     }
 
     public init(from decoder: Decoder) throws {
@@ -140,12 +146,14 @@ public struct CachedDashboardState: Codable, Sendable {
         documentFetchedAt = try c.decodeIfPresent(Date.self, forKey: .documentFetchedAt) ?? updatedAt
         connectionHash = try c.decodeIfPresent(String.self, forKey: .connectionHash)
         needsRevalidation = try c.decodeIfPresent(Bool.self, forKey: .needsRevalidation) ?? false
+        variableOptionsLoaded = try c.decodeIfPresent(Bool.self, forKey: .variableOptionsLoaded) ?? true
     }
 
-    /// Strips raw Loki log payloads and redacts free-text textbox variable values (both in
-    /// `variableValues` and in `document.templating.list[].current`) before persisting to disk.
-    /// Marks `needsRevalidation = true` whenever any log panel or textbox value/default was
-    /// redacted so reopening the dashboard refreshes right away instead of skipping for 30 s.
+    /// Strips raw Loki log payloads and redacts free-text textbox variable values and defaults
+    /// (`variableValues`, `document.templating.list[].current`, and `document.templating.list[].query`)
+    /// before persisting to disk. Marks `needsRevalidation = true` whenever any log panel or textbox
+    /// value/default was redacted so reopening the dashboard fetches the live document and refreshes
+    /// right away instead of running queries with an empty redacted filter.
     public func sanitizedForDiskPersistence() -> CachedDashboardState {
         var strippedLogs = false
         let filteredPanels = panelData.filter { _, value in
@@ -175,14 +183,14 @@ public struct CachedDashboardState: Codable, Sendable {
         if let list = document.templating?.list, !textboxNames.isEmpty {
             let cleanList = list.map { v -> TemplateVariable in
                 guard v.type == "textbox" else { return v }
-                if v.current != nil {
+                if v.current != nil || v.query != nil {
                     redactedTextbox = true
                 }
                 return TemplateVariable(
                     name: v.name,
                     label: v.label,
                     type: v.type,
-                    query: v.query,
+                    query: nil,
                     includeAll: v.includeAll,
                     allValue: v.allValue,
                     current: nil
@@ -211,7 +219,8 @@ public struct CachedDashboardState: Codable, Sendable {
             updatedAt: updatedAt,
             documentFetchedAt: documentFetchedAt,
             connectionHash: connectionHash,
-            needsRevalidation: needsRevalidation || strippedLogs || redactedTextbox
+            needsRevalidation: needsRevalidation || strippedLogs || redactedTextbox,
+            variableOptionsLoaded: variableOptionsLoaded
         )
     }
 }
@@ -318,27 +327,25 @@ public final class DashboardCacheStore: Sendable {
                 }
 
                 if let saveKey = op.fireAndForgetSaveKey {
-                    // Coalesce into an existing fire-and-forget save for the same key if no barrier
-                    // (read, clear, prune, drain, or replied save) separates them.
-                    for idx in stride(from: queue.count - 1, through: 0, by: -1) {
-                        if queue[idx].isBarrier { break }
-                        if queue[idx].fireAndForgetSaveKey == saveKey {
-                            queue[idx] = op
-                            return nil
-                        }
+                    let segmentStart = queue.lastIndex(where: \.isBarrier).map { $0 + 1 } ?? 0
+                    // Coalesce into an existing fire-and-forget save in the current barrier segment
+                    // and move the replacement to the tail so recency ordering stays accurate.
+                    if segmentStart < queue.count,
+                       let existingIdx = queue[segmentStart...].firstIndex(where: { $0.fireAndForgetSaveKey == saveKey })
+                    {
+                        queue.remove(at: existingIdx)
+                        queue.append(op)
+                        return nil
                     }
-                    // Enforce an upper bound on retained fire-and-forget snapshots during I/O stalls.
-                    // Prefer dropping the oldest fire-and-forget save after the last barrier so pending
-                    // reads keep read-your-own-write ordering.
-                    let pendingSaveCount = queue.reduce(0) { $0 + ($1.fireAndForgetSaveKey != nil ? 1 : 0) }
-                    if pendingSaveCount >= maxPendingFireAndForgetSaves {
-                        let lastBarrierIdx = queue.lastIndex(where: \.isBarrier)
-                        let searchStart = lastBarrierIdx.map { $0 + 1 } ?? 0
-                        if let tailOldest = queue[searchStart...].firstIndex(where: { $0.fireAndForgetSaveKey != nil }) {
-                            queue.remove(at: tailOldest)
-                        } else if let anyOldest = queue.firstIndex(where: { $0.fireAndForgetSaveKey != nil }) {
-                            queue.remove(at: anyOldest)
-                        }
+                    // Enforce an upper bound ONLY on fire-and-forget saves after the last barrier;
+                    // never evict a save that sits in front of a queued read/load/barrier.
+                    let tailSaveCount = segmentStart < queue.count
+                        ? queue[segmentStart...].reduce(0) { $0 + ($1.fireAndForgetSaveKey != nil ? 1 : 0) }
+                        : 0
+                    if tailSaveCount >= maxPendingFireAndForgetSaves,
+                       let tailOldest = queue[segmentStart...].firstIndex(where: { $0.fireAndForgetSaveKey != nil })
+                    {
+                        queue.remove(at: tailOldest)
                     }
                     queue.append(op)
                     return nil
@@ -401,7 +408,8 @@ public final class DashboardCacheStore: Sendable {
         directory: URL? = nil,
         maxDiskDashboards: Int = 50,
         maxPendingSaves: Int = 64,
-        encryptionKey: SymmetricKey? = nil
+        encryptionKey: SymmetricKey? = nil,
+        startGate: (@Sendable () async -> Void)? = nil
     ) {
         let baseDirectory: URL
         let legacyPlaintextDirectory: URL?
@@ -435,6 +443,9 @@ public final class DashboardCacheStore: Sendable {
             // Always clean up any legacy v1 plaintext cache directory on startup, regardless of
             // offline state or Keychain availability.
             engine.removeLegacyPlaintextDirectory()
+            if let startGate {
+                await startGate()
+            }
 
             while let op = await queue.next() {
                 switch op {
@@ -792,6 +803,9 @@ public final class DashboardCacheStore: Sendable {
             let fresh = SymmetricKey(size: .bits256)
             let addStatus = Self.addDeviceCacheKey(fresh)
             if addStatus == errSecSuccess {
+                // Any files already in baseDirectory were encrypted and HMAC-named under a
+                // previous lost key and can never be decrypted again; purge them now.
+                clear(for: nil)
                 cachedKey = fresh
                 return fresh
             }
