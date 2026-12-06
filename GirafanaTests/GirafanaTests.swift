@@ -3745,6 +3745,229 @@ final class GirafanaTests: XCTestCase {
         XCTAssertTrue(state.userEditedVariableNames.isEmpty)
         XCTAssertTrue(state.canRunPanelOnlyQuery(isStateAligned: true))
     }
+
+    @MainActor
+    func testTransientKeychainErrorFailsClientConstructionWithoutTriggeringRotation() async throws {
+        let suiteName = "app.girafana.tests.transientclient.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-transientclient-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let server = ServerProfile(name: "ProxyServer", baseURL: "https://proxy.example.com", authMethod: .bearerToken)
+        let headers = [CustomHTTPHeader(name: "X-Proxy-Auth", value: "proxy-secret")]
+        let tokenAccount = "grafana-token-\(server.id.uuidString)"
+        let headersAccount = "grafana-headers-\(server.id.uuidString)"
+        let tokenData = Data("glsa_valid_token".utf8)
+        let headersData = try JSONEncoder().encode(headers)
+
+        final class KeychainFaultBox: @unchecked Sendable {
+            enum Fault { case none, headersTransient, tokenTransient }
+            private let lock = NSLock()
+            private var fault: Fault = .none
+            func set(_ newFault: Fault) { lock.withLock { fault = newFault } }
+            func get() -> Fault { lock.withLock { fault } }
+        }
+        let faultBox = KeychainFaultBox()
+
+        let credStore = CredentialStore(
+            service: suiteName,
+            suiteName: suiteName,
+            useKeychain: false,
+            keychainDataReader: { account in
+                let fault = faultBox.get()
+                if account == tokenAccount {
+                    return fault == .tokenTransient ? .transientError(errSecInteractionNotAllowed) : .found(tokenData)
+                }
+                if account == headersAccount {
+                    return fault == .headersTransient ? .transientError(errSecInteractionNotAllowed) : .found(headersData)
+                }
+                return .notFound
+            }
+        )
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        // Persist server profile metadata in registry without writing token/headers to UserDefaults fallback.
+        credStore.upsertServer(server, token: nil, customHeaders: nil, makeActive: true)
+
+        let state = AppState(store: credStore, cacheStore: diskStore)
+        let expectedHash = try XCTUnwrap(state.resolvedConnectionHash(for: server.id))
+        let initialClient = try await state.makeClientWithHashAsync(for: server.id)
+        XCTAssertEqual(initialClient.connectionHash, expectedHash)
+
+        let snap = CachedDashboardState(
+            serverID: server.id,
+            dashboardUID: "proxy-dash",
+            document: DashboardDocument(uid: "proxy-dash", title: "Proxy Dash", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date()
+        )
+        state.cacheDashboard(snap)
+        await diskStore.drain()
+        let revBefore = state.connectionRevision(for: server.id)
+
+        // 1. Transient Keychain error on custom headers must FAIL client construction with
+        // `.keychainUnavailable` instead of substituting `[]` and looking like a rotation.
+        faultBox.set(.headersTransient)
+        do {
+            _ = try await state.makeClientWithHashAsync(for: server.id)
+            XCTFail("Expected GrafanaError.keychainUnavailable on transient headers error")
+        } catch GrafanaError.keychainUnavailable(let status) {
+            XCTAssertEqual(status, errSecInteractionNotAllowed)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(state.connectionRevision(for: server.id), revBefore)
+        XCTAssertEqual(state.resolvedConnectionHash(for: server.id), expectedHash)
+        XCTAssertNotNil(state.cachedDashboard(for: "proxy-dash", serverID: server.id))
+
+        // 2. Transient Keychain error on token must also FAIL with `.keychainUnavailable` (not `.missingCredentials`).
+        faultBox.set(.tokenTransient)
+        do {
+            _ = try await state.makeClientWithHashAsync(for: server.id)
+            XCTFail("Expected GrafanaError.keychainUnavailable on transient token error")
+        } catch GrafanaError.keychainUnavailable(let status) {
+            XCTAssertEqual(status, errSecInteractionNotAllowed)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(state.connectionRevision(for: server.id), revBefore)
+        XCTAssertEqual(state.resolvedConnectionHash(for: server.id), expectedHash)
+
+        // 3. Recovery: once Keychain succeeds again, client hash matches original and cache stays intact.
+        faultBox.set(.none)
+        let recoveredClient = try await state.makeClientWithHashAsync(for: server.id)
+        XCTAssertEqual(recoveredClient.connectionHash, expectedHash)
+        let diskStillPresent = await diskStore.loadDashboard(uid: "proxy-dash", serverID: server.id, connectionHash: expectedHash)
+        XCTAssertEqual(diskStillPresent?.document.title, "Proxy Dash")
+    }
+
+    @MainActor
+    func testICloudReconciliationVerifiesActiveCredentialOnceAndUpdatesHasToken() {
+        let suiteName = "app.girafana.tests.icloudsinglelookup.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-icloudsinglelookup-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let server = ServerProfile(name: "Active", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(server, token: "glsa_a", makeActive: true)
+
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var counts: [UUID: Int] = [:]
+            private var returnTransient = true
+            func setTransient(_ value: Bool) { lock.withLock { returnTransient = value } }
+            func resetCounts() { lock.withLock { counts.removeAll() } }
+            func count(for id: UUID) -> Int { lock.withLock { counts[id] ?? 0 } }
+            func recordAndShouldBeTransient(for id: UUID) -> Bool {
+                lock.withLock {
+                    counts[id, default: 0] += 1
+                    return returnTransient
+                }
+            }
+        }
+        let box = CounterBox()
+        // Cold launch hits a transient Keychain error, so server starts unverified (`hasToken == false`).
+        let state = AppState(
+            store: credStore,
+            cacheStore: diskStore,
+            syncCredentialVerifier: { profile, store in
+                if box.recordAndShouldBeTransient(for: profile.id) {
+                    return .transientError
+                }
+                return AppState.defaultSyncCredentialVerifier(for: profile, store: store)
+            }
+        )
+        XCTAssertFalse(state.hasToken)
+
+        // Next iCloud sync reconciliation succeeds: must read active credentials ONCE and set `hasToken = true`.
+        box.resetCounts()
+        box.setTransient(false)
+        state.applyICloudSyncResult(previousActiveID: server.id)
+
+        XCTAssertEqual(box.count(for: server.id), 1)
+        XCTAssertTrue(state.hasToken)
+        XCTAssertNotNil(state.resolvedConnectionHash(for: server.id))
+    }
+
+    @MainActor
+    func testInactiveServerWithDefaultLokiUIDStillResolvesPromUIDFromDiskCatalog() async throws {
+        let suiteName = "app.girafana.tests.inactivelokimerge.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-inactivelokimerge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let serverA = ServerProfile(name: "Active", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        let serverB = ServerProfile(
+            name: "InactivePinned",
+            baseURL: "https://b.example.com",
+            defaultLokiUID: "loki-uid",
+            authMethod: .bearerToken
+        )
+        credStore.upsertServer(serverA, token: "glsa_a", makeActive: true)
+        credStore.upsertServer(serverB, token: "glsa_b", makeActive: false)
+
+        let hashB = ServerProfile.effectiveConnectionHash(profile: serverB, token: "glsa_b", customHeaders: [])
+        let catalogB = CachedServerCatalog(
+            serverID: serverB.id,
+            dashboards: [],
+            datasources: [
+                DatasourceInfo(id: 1, uid: "prom-uid", name: "Prometheus", type: "prometheus", isDefault: false),
+                DatasourceInfo(id: 2, uid: "loki-uid", name: "Loki", type: "loki", isDefault: false),
+            ],
+            updatedAt: Date(),
+            connectionHash: hashB
+        )
+        await diskStore.saveCatalog(catalogB, connectionHash: hashB)
+
+        let state = AppState(store: credStore, cacheStore: diskStore)
+        // Verify inactive server B without hydrating its catalog into RAM (`serverCatalogCache[B]` stays nil).
+        state.reconcileInactiveServerConnectionHash(for: serverB.id, observedHash: hashB)
+
+        let promPanel = GrafanaPanel(
+            id: 1, title: "Prom UID-Only", description: nil, type: "stat",
+            datasource: DatasourceRef(type: nil, uid: "prom-uid"),
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "up", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let lokiPanel = GrafanaPanel(
+            id: 2, title: "Loki UID-Only", description: nil, type: "table",
+            datasource: DatasourceRef(type: nil, uid: "loki-uid"),
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "{job=\"app\"}", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let statVal: PanelRenderData = .stat([StatItem(id: "1", label: "Up", formattedValue: "1", rawValue: 1, color: .green)])
+        let lokiVal: PanelRenderData = .table(columns: ["Line"], rows: [["secret-log"]])
+        let snapB = CachedDashboardState(
+            serverID: serverB.id,
+            dashboardUID: "inactive-uid-dash",
+            document: DashboardDocument(uid: "inactive-uid-dash", title: "Inactive", tags: nil, panels: [promPanel, lokiPanel], templating: nil),
+            panelData: [1: statVal, 2: lokiVal],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 12,
+            updatedAt: Date()
+        )
+        state.cacheDashboard(snapB, expectedConnectionHash: hashB)
+        await diskStore.drain()
+
+        let loadedRaw = await diskStore.loadDashboard(uid: "inactive-uid-dash", serverID: serverB.id, connectionHash: hashB)
+        let loaded = try XCTUnwrap(loadedRaw)
+        // Known Prometheus uid-only panel resolved from on-disk catalog is KEPT; Loki panel is STRIPPED.
+        XCTAssertEqual(loaded.panelData[1], statVal)
+        XCTAssertNil(loaded.panelData[2])
+        XCTAssertTrue(loaded.needsRevalidation)
+    }
 }
 
 #if os(iOS)

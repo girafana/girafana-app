@@ -372,23 +372,25 @@ final class AppState {
         return nil
     }
 
-    func reloadFromStore() {
+    func reloadFromStore(verifyActiveCredentials: Bool = true) {
         servers = store.loadServers()
         activeServerID = store.loadActiveServerID()
         let validIDs = Set(servers.map(\.id))
         verifiedConnectionHashByServer = verifiedConnectionHashByServer.filter { validIDs.contains($0.key) }
         if let active = activeServer {
-            switch verifyConnectionCredentialsSync(for: active) {
-            case .verified(let hash):
-                hasToken = true
-                verifiedConnectionHashByServer[active.id] = hash
-            case .missing:
-                hasToken = false
-                verifiedConnectionHashByServer.removeValue(forKey: active.id)
-            case .transientError:
-                // Transient Keychain error (e.g. locked device): preserve any already-verified
-                // identity for this server instead of dropping auth state or purging caches.
-                hasToken = verifiedConnectionHashByServer[active.id] != nil
+            if verifyActiveCredentials {
+                switch verifyConnectionCredentialsSync(for: active) {
+                case .verified(let hash):
+                    hasToken = true
+                    verifiedConnectionHashByServer[active.id] = hash
+                case .missing:
+                    hasToken = false
+                    verifiedConnectionHashByServer.removeValue(forKey: active.id)
+                case .transientError:
+                    // Transient Keychain error (e.g. locked device): preserve any already-verified
+                    // identity for this server instead of dropping auth state or purging caches.
+                    hasToken = verifiedConnectionHashByServer[active.id] != nil
+                }
             }
             favorites = store.loadFavorites(for: active.id)
         } else {
@@ -611,18 +613,23 @@ final class AppState {
         let wasConfigured = isConfigured
         let previousHashes = verifiedConnectionHashByServer
         let previousProfilesByID = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
-        reloadFromStore()
+        reloadFromStore(verifyActiveCredentials: false)
         let validServerIDs = Set(servers.map(\.id))
         alertsByServer = alertsByServer.filter { validServerIDs.contains($0.key) }
         cachedPrometheusUIDsByServer = cachedPrometheusUIDsByServer.filter { validServerIDs.contains($0.key) }
         lastAlertsRefreshByServer = lastAlertsRefreshByServer.filter { validServerIDs.contains($0.key) }
         pruneDashboardCache(keepingServerIDs: validServerIDs)
 
-        // Any surviving server whose endpoint, auth method, username, TLS setting, token, or
-        // custom proxy headers changed through iCloud gets a fresh connection revision and cache
-        // invalidation. Transient Keychain errors (e.g. locked device) never clear any cache.
+        // Perform a single 3-state Keychain lookup per surviving server throughout reconciliation
+        // so `hasToken`, `verifiedConnectionHashByServer`, and cache invalidation always observe one
+        // consistent result. Transient Keychain errors never clear any cache.
+        let resolvedActiveID = activeServer?.id
+        if resolvedActiveID == nil {
+            hasToken = false
+        }
         var activeConnectionChanged = false
         for server in servers {
+            let isActive = (server.id == resolvedActiveID)
             let profileChanged = previousProfilesByID[server.id].map { oldProfile in
                 oldProfile.normalizedBaseURL != server.normalizedBaseURL
                     || oldProfile.authMethod != server.authMethod
@@ -635,41 +642,49 @@ final class AppState {
                 if let oldHash = previousHashes[server.id] {
                     if oldHash != newHash {
                         clearDashboardCache(for: server.id)
-                        if server.id == activeServerID {
+                        if isActive {
                             activeConnectionChanged = true
                         }
                     }
-                    if server.id == activeServerID {
-                        verifiedConnectionHashByServer[server.id] = newHash
-                    } else {
-                        verifiedConnectionHashByServer.removeValue(forKey: server.id)
-                    }
                 } else if profileChanged {
                     clearDashboardCache(for: server.id)
-                    if server.id == activeServerID {
+                    if isActive {
                         activeConnectionChanged = true
                     }
+                }
+                if isActive {
+                    verifiedConnectionHashByServer[server.id] = newHash
+                    hasToken = true
+                } else {
+                    verifiedConnectionHashByServer.removeValue(forKey: server.id)
                 }
             case .missing:
                 if previousHashes[server.id] != nil || profileChanged {
                     clearDashboardCache(for: server.id)
-                    if server.id == activeServerID {
+                    if isActive {
                         activeConnectionChanged = true
                     }
                 }
                 verifiedConnectionHashByServer.removeValue(forKey: server.id)
+                if isActive {
+                    hasToken = false
+                }
             case .transientError:
                 // Never clear RAM or disk cache on a transient Keychain error. Preserve verified
                 // state when the profile itself did not change; if profile fields changed, leave
                 // cache untouched on disk while avoiding reuse of an old-endpoint hash.
                 if profileChanged {
                     verifiedConnectionHashByServer.removeValue(forKey: server.id)
-                    if server.id == activeServerID {
+                    if isActive {
                         hasToken = false
                     }
-                } else if server.id == activeServerID, let oldHash = previousHashes[server.id] {
-                    verifiedConnectionHashByServer[server.id] = oldHash
-                    hasToken = true
+                } else if isActive {
+                    if let oldHash = previousHashes[server.id] {
+                        verifiedConnectionHashByServer[server.id] = oldHash
+                        hasToken = true
+                    } else {
+                        hasToken = false
+                    }
                 }
             }
         }
@@ -905,25 +920,21 @@ final class AppState {
         return true
     }
 
-    private func knownDatasources(for serverID: UUID?) -> [DatasourceInfo] {
-        var result: [DatasourceInfo]
-        if let serverID {
-            if serverID == activeServerID, !datasources.isEmpty {
-                result = datasources
-            } else {
-                result = serverCatalogCache[serverID]?.datasources ?? []
-            }
-            if let profile = servers.first(where: { $0.id == serverID }),
-               let defaultLoki = profile.defaultLokiUID?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !defaultLoki.isEmpty,
-               !result.contains(where: { $0.uid == defaultLoki })
-            {
-                result.append(DatasourceInfo(id: -1, uid: defaultLoki, name: "Loki", type: "loki", isDefault: nil))
-            }
-        } else {
-            result = datasources
+    /// Returns the server's full RAM datasource catalog if loaded (leaving it empty when not yet
+    /// hydrated so `DashboardCacheStore` falls back to the server's on-disk catalog), together with
+    /// any configured `defaultLokiUID` to merge on top.
+    private func knownDatasources(for serverID: UUID?) -> (datasources: [DatasourceInfo], defaultLokiUID: String?) {
+        guard let serverID else {
+            return (datasources, activeServer?.defaultLokiUID)
         }
-        return result
+        let ramDatasources: [DatasourceInfo]
+        if serverID == activeServerID, !datasources.isEmpty {
+            ramDatasources = datasources
+        } else {
+            ramDatasources = serverCatalogCache[serverID]?.datasources ?? []
+        }
+        let defaultLokiUID = servers.first(where: { $0.id == serverID })?.defaultLokiUID
+        return (ramDatasources, defaultLokiUID)
     }
 
     func cacheDashboard(
@@ -943,10 +954,12 @@ final class AppState {
         stamped.connectionHash = connHash
         storeInMemoryDashboardCache(stamped, connectionHash: connHash)
         guard stamped.serverID != ServerProfile.demoServerID else { return }
+        let dsContext = knownDatasources(for: targetServerID)
         cacheStore.enqueueSaveDashboard(
             stamped,
             connectionHash: connHash,
-            knownDatasources: knownDatasources(for: targetServerID)
+            knownDatasources: dsContext.datasources,
+            defaultLokiUID: dsContext.defaultLokiUID
         )
     }
 

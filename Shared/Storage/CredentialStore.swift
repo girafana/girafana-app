@@ -13,6 +13,7 @@ public final class CredentialStore: Sendable {
     private let service: String
     private let suiteName: String?
     private let useKeychain: Bool
+    private let keychainDataReader: (@Sendable (String) -> KeychainLookupResult<Data>)?
 
     // Multi-server storage keys
     private let serversAccount = "grafana-servers-v2"
@@ -60,11 +61,13 @@ public final class CredentialStore: Sendable {
     public init(
         service: String = "app.girafana.shared",
         suiteName: String? = nil,
-        useKeychain: Bool = true
+        useKeychain: Bool = true,
+        keychainDataReader: (@Sendable (String) -> KeychainLookupResult<Data>)? = nil
     ) {
         self.service = service
         self.suiteName = suiteName
         self.useKeychain = useKeychain
+        self.keychainDataReader = keychainDataReader
     }
 
     private struct ServerRegistry: Codable, Sendable {
@@ -81,6 +84,9 @@ public final class CredentialStore: Sendable {
     // MARK: - Keychain Helpers (Shared across App + WidgetKit + optional iCloud Keychain)
 
     private func loadKeychainDataStatus(account: String) -> KeychainLookupResult<Data> {
+        if let keychainDataReader {
+            return keychainDataReader(account)
+        }
         guard useKeychain else { return .notFound }
 
         // On macOS, strictly use the Data Protection Keychain (entitlement-based, like iOS)

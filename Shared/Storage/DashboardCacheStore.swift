@@ -407,7 +407,7 @@ public final class DashboardCacheStore: Sendable {
     private enum Operation: Sendable {
         case saveCatalog(CachedServerCatalog, connectionHash: String, reply: CheckedContinuation<Bool, Never>?)
         case loadCatalog(serverID: UUID, connectionHash: String, reply: CheckedContinuation<CachedServerCatalog?, Never>)
-        case saveDashboard(CachedDashboardState, connectionHash: String, knownDatasources: [DatasourceInfo], reply: CheckedContinuation<Bool, Never>?)
+        case saveDashboard(CachedDashboardState, connectionHash: String, knownDatasources: [DatasourceInfo], defaultLokiUID: String?, reply: CheckedContinuation<Bool, Never>?)
         case loadDashboard(uid: String, serverID: UUID?, connectionHash: String, reply: CheckedContinuation<CachedDashboardState?, Never>)
         case loadRecentDashboards(serverID: UUID, connectionHash: String, limit: Int, reply: CheckedContinuation<[CachedDashboardState], Never>)
         case clear(serverID: UUID?, reply: CheckedContinuation<Void, Never>?)
@@ -418,7 +418,7 @@ public final class DashboardCacheStore: Sendable {
             switch self {
             case .saveCatalog(let catalog, let hash, nil):
                 return .catalog(serverID: catalog.serverID, connectionHash: hash)
-            case .saveDashboard(let snapshot, let hash, _, nil):
+            case .saveDashboard(let snapshot, let hash, _, _, nil):
                 return .dashboard(serverID: snapshot.serverID, connectionHash: hash, uid: snapshot.dashboardUID)
             default:
                 return nil
@@ -427,7 +427,7 @@ public final class DashboardCacheStore: Sendable {
 
         var isBarrier: Bool {
             switch self {
-            case .saveCatalog(_, _, nil), .saveDashboard(_, _, _, nil):
+            case .saveCatalog(_, _, nil), .saveDashboard(_, _, _, _, nil):
                 return false
             default:
                 return true
@@ -597,8 +597,13 @@ public final class DashboardCacheStore: Sendable {
                     reply?.resume(returning: ok)
                 case .loadCatalog(let serverID, let hash, let reply):
                     reply.resume(returning: engine.loadCatalog(for: serverID, connectionHash: hash))
-                case .saveDashboard(let snapshot, let hash, let knownDatasources, let reply):
-                    let ok = engine.saveDashboard(snapshot, connectionHash: hash, knownDatasources: knownDatasources)
+                case .saveDashboard(let snapshot, let hash, let knownDatasources, let defaultLokiUID, let reply):
+                    let ok = engine.saveDashboard(
+                        snapshot,
+                        connectionHash: hash,
+                        knownDatasources: knownDatasources,
+                        defaultLokiUID: defaultLokiUID
+                    )
                     reply?.resume(returning: ok)
                 case .loadDashboard(let uid, let serverID, let hash, let reply):
                     reply.resume(returning: engine.loadDashboard(uid: uid, serverID: serverID, connectionHash: hash))
@@ -631,9 +636,10 @@ public final class DashboardCacheStore: Sendable {
     public func enqueueSaveDashboard(
         _ snapshot: CachedDashboardState,
         connectionHash: String = "default",
-        knownDatasources: [DatasourceInfo] = []
+        knownDatasources: [DatasourceInfo] = [],
+        defaultLokiUID: String? = nil
     ) {
-        queue.enqueue(.saveDashboard(snapshot, connectionHash: connectionHash, knownDatasources: knownDatasources, reply: nil))
+        queue.enqueue(.saveDashboard(snapshot, connectionHash: connectionHash, knownDatasources: knownDatasources, defaultLokiUID: defaultLokiUID, reply: nil))
     }
 
     public func enqueueClear(for serverID: UUID? = nil) {
@@ -663,10 +669,11 @@ public final class DashboardCacheStore: Sendable {
     public func saveDashboard(
         _ snapshot: CachedDashboardState,
         connectionHash: String = "default",
-        knownDatasources: [DatasourceInfo] = []
+        knownDatasources: [DatasourceInfo] = [],
+        defaultLokiUID: String? = nil
     ) async -> Bool {
         await withCheckedContinuation { reply in
-            queue.enqueue(.saveDashboard(snapshot, connectionHash: connectionHash, knownDatasources: knownDatasources, reply: reply))
+            queue.enqueue(.saveDashboard(snapshot, connectionHash: connectionHash, knownDatasources: knownDatasources, defaultLokiUID: defaultLokiUID, reply: reply))
         }
     }
 
@@ -824,10 +831,11 @@ public final class DashboardCacheStore: Sendable {
         func saveDashboard(
             _ snapshot: CachedDashboardState,
             connectionHash: String,
-            knownDatasources: [DatasourceInfo]
+            knownDatasources: [DatasourceInfo],
+            defaultLokiUID: String?
         ) -> Bool {
             guard let key = resolveEncryptionKey(), ensureDirectory() else { return false }
-            let resolvedDatasources: [DatasourceInfo]
+            var resolvedDatasources: [DatasourceInfo]
             if !knownDatasources.isEmpty {
                 resolvedDatasources = knownDatasources
             } else if let sid = snapshot.serverID,
@@ -836,6 +844,12 @@ public final class DashboardCacheStore: Sendable {
                 resolvedDatasources = catalog.datasources
             } else {
                 resolvedDatasources = []
+            }
+            if let lokiUID = defaultLokiUID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !lokiUID.isEmpty,
+               !resolvedDatasources.contains(where: { $0.uid == lokiUID })
+            {
+                resolvedDatasources.append(DatasourceInfo(id: -1, uid: lokiUID, name: "Loki", type: "loki", isDefault: nil))
             }
             var sanitized = snapshot.sanitizedForDiskPersistence(knownDatasources: resolvedDatasources)
             sanitized.connectionHash = connectionHash

@@ -3,6 +3,7 @@ import Foundation
 public enum GrafanaError: LocalizedError, Sendable {
     case invalidURL
     case missingCredentials
+    case keychainUnavailable(Int32)
     case httpStatus(Int, String)
     case decodingFailed(String)
 
@@ -13,6 +14,7 @@ public enum GrafanaError: LocalizedError, Sendable {
         switch self {
         case .invalidURL: return "Invalid Grafana server URL."
         case .missingCredentials: return "Sign in to this server in Settings → Servers."
+        case .keychainUnavailable: return "Credentials are temporarily unavailable from Keychain. Try again in a moment."
         case .httpStatus(let code, _):
             if code == 401 || code == 403 {
                 return "Grafana didn’t accept the token or password (HTTP \(code))."
@@ -25,6 +27,7 @@ public enum GrafanaError: LocalizedError, Sendable {
         switch self {
         case .invalidURL: return "Invalid Grafana server URL."
         case .missingCredentials: return "Configure your Grafana URL and credentials in Settings."
+        case .keychainUnavailable: return "Credentials are temporarily unavailable from Keychain. Try again in a moment."
         case .httpStatus(let code, let detail):
             if code == 401 || code == 403 {
                 return "Authentication failed (HTTP \(code)). Check your credentials or reverse-proxy headers."
@@ -241,22 +244,43 @@ public actor GrafanaClient {
             resolvedToken = nil
             auth = .anonymous
         case .bearerToken:
-            guard let secret = store.loadToken(for: profile.id), !secret.isEmpty else {
+            switch store.loadTokenStatus(for: profile.id) {
+            case .found(let secret):
+                let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw GrafanaError.missingCredentials }
+                resolvedToken = trimmed
+                auth = .bearer(trimmed)
+            case .notFound:
                 throw GrafanaError.missingCredentials
+            case .transientError(let status):
+                throw GrafanaError.keychainUnavailable(status)
             }
-            resolvedToken = secret
-            auth = .bearer(secret)
         case .basicAuth:
-            guard let secret = store.loadToken(for: profile.id),
-                  !secret.isEmpty,
-                  let username = profile.username?.trimmingCharacters(in: .whitespacesAndNewlines),
+            guard let username = profile.username?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !username.isEmpty else {
                 throw GrafanaError.missingCredentials
             }
-            resolvedToken = secret
-            auth = .basic(username: username, password: secret)
+            switch store.loadTokenStatus(for: profile.id) {
+            case .found(let secret):
+                let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw GrafanaError.missingCredentials }
+                resolvedToken = trimmed
+                auth = .basic(username: username, password: trimmed)
+            case .notFound:
+                throw GrafanaError.missingCredentials
+            case .transientError(let status):
+                throw GrafanaError.keychainUnavailable(status)
+            }
         }
-        let headers = store.loadCustomHeaders(for: profile.id)
+        let headers: [CustomHTTPHeader]
+        switch store.loadCustomHeadersStatus(for: profile.id) {
+        case .found(let loaded):
+            headers = loaded
+        case .notFound:
+            headers = []
+        case .transientError(let status):
+            throw GrafanaError.keychainUnavailable(status)
+        }
         let client = GrafanaClient(
             baseURL: url,
             auth: auth,

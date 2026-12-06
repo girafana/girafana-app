@@ -691,7 +691,7 @@ struct GrafanaAdminSetup: Sendable {
                 case .httpStatus(403, _): self = .notAdmin(signIn)
                 case .httpStatus(404, _): self = .grafanaTooOld
                 case .httpStatus(let code, _): self = .unexpectedStatus(code)
-                case .decodingFailed, .invalidURL, .missingCredentials: self = .unexpectedReply
+                case .decodingFailed, .invalidURL, .missingCredentials, .keychainUnavailable: self = .unexpectedReply
                 }
             } else {
                 self = .connection
