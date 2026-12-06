@@ -2780,6 +2780,7 @@ final class GirafanaTests: XCTestCase {
         XCTAssertNil(credStore.loadActiveServerID())
     }
 
+    @MainActor
     func testPanelBatchCoalescerStopsDeliveryAfterCancel() async {
         final class DeliveryRecorder: @unchecked Sendable {
             private let lock = NSLock()
@@ -2788,18 +2789,108 @@ final class GirafanaTests: XCTestCase {
             func snapshot() -> [[Int: PanelRenderData]] { lock.withLock { batches } }
         }
         let recorder = DeliveryRecorder()
-        let coalescer = PanelBatchCoalescer { batch in
-            recorder.append(batch)
-        }
+        let flushGate = AlertTestGate<Void>()
+        let coalescer = PanelBatchCoalescer(
+            waitForFlush: { await flushGate.pause() },
+            deliver: { batch in recorder.append(batch) }
+        )
+
+        // First batch delivers immediately; second batch waits deterministically on `flushGate`.
         await coalescer.enqueue([1: .empty])
         await coalescer.enqueue([2: .empty])
+        await flushGate.waitUntilPaused()
+
+        // Cancel while flush is waiting, release the gate, and attempt another enqueue.
         await coalescer.cancel()
+        flushGate.resume(returning: ())
         await coalescer.enqueue([3: .empty])
-        try? await Task.sleep(for: .milliseconds(130))
+        await Task.yield()
 
         let delivered = recorder.snapshot()
         XCTAssertEqual(delivered.count, 1)
         XCTAssertEqual(delivered.first, [1: .empty])
+    }
+
+    func testCancelInFlightClearsLoadingFlagsForRetainedPagerPage() {
+        let doc = DashboardDocument(uid: "pager-dash", title: "Pager", tags: nil, panels: nil, templating: nil)
+        let freshSnap = CachedDashboardState(
+            serverID: UUID(),
+            dashboardUID: "pager-dash",
+            document: doc,
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date()
+        )
+
+        var state = DashboardRefreshState(initialSnapshot: freshSnap)
+        let gen = state.beginQueryGeneration()
+        state.beginLoading(hasVisibleCache: true)
+        XCTAssertTrue(state.isLoading)
+        XCTAssertTrue(state.isRefreshingInBackground)
+
+        state.cancelAllInFlight()
+        XCTAssertFalse(state.isLoading)
+        XCTAssertFalse(state.isRefreshingInBackground)
+
+        state.finishLoading(generation: gen)
+        XCTAssertFalse(state.isLoading)
+        XCTAssertFalse(state.isRefreshingInBackground)
+
+        let returnGen = state.beginQueryGeneration()
+        state.finishLoading(generation: returnGen)
+        XCTAssertFalse(state.isLoading)
+        XCTAssertFalse(state.isRefreshingInBackground)
+    }
+
+    func testTimeRangeChangePreservesPendingVariableOptionsLookup() throws {
+        let promDS = DatasourceRef(type: "prometheus", uid: "prom")
+        let panel = GrafanaPanel(
+            id: 1, title: "CPU", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "up", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let doc = DashboardDocument(
+            uid: "loki-opts",
+            title: "Loki Opts",
+            tags: nil,
+            panels: [panel],
+            templating: TemplatingSection(list: [
+                TemplateVariable(name: "env", label: "Env", type: "query", query: .string("label_values(cluster)"), includeAll: true, allValue: ".+", current: nil)
+            ])
+        )
+        let serverID = UUID()
+        let okData: PanelRenderData = .stat([StatItem(id: "1", label: "CPU", formattedValue: "10%", rawValue: 10, color: .green)])
+
+        var state = DashboardRefreshState()
+        let initialQueryGen = state.beginQueryGeneration()
+        let optionsGen = state.beginVariableOptionsGeneration()
+        state.applyColdDocument(doc, variables: ["env": ".+"], fetchedAt: Date(), preserveMatchingOptions: false)
+
+        state.selectTimeRange(.h24)
+        let rangeQueryGen = state.beginQueryGeneration()
+        XCTAssertNotEqual(rangeQueryGen, initialQueryGen)
+        XCTAssertTrue(state.shouldAcceptVariableOptions(generation: optionsGen))
+
+        let req24 = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        _ = state.applyQueryResults([1: okData], for: req24, panels: [panel], serverID: serverID, dashboardUID: "loki-opts", durationMs: 15)
+        XCTAssertEqual(state.committedSnapshot?.timeRange, .h24)
+
+        XCTAssertTrue(state.shouldAcceptVariableOptions(generation: optionsGen))
+        let patched = state.applyVariableOptionsResult(
+            for: doc,
+            options: ["env": ["prod", "staging"]],
+            serverID: serverID,
+            dashboardUID: "loki-opts"
+        )
+        XCTAssertEqual(state.dynamicVariableOptions, ["env": ["prod", "staging"]])
+        XCTAssertEqual(patched?.dynamicVariableOptions, ["env": ["prod", "staging"]])
+        XCTAssertEqual(patched?.timeRange, .h24)
+
+        state.cancelAllInFlight()
+        XCTAssertFalse(state.shouldAcceptVariableOptions(generation: optionsGen))
     }
 
     @MainActor
