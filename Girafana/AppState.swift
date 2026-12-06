@@ -124,6 +124,8 @@ final class AppState {
     @ObservationIgnored private var credentialCheckTokenByServer: [UUID: Int] = [:]
     @ObservationIgnored private var globalCredentialCheckEpoch: Int = 0
     @ObservationIgnored private var cacheHydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var serverSwitchPersistenceTask: Task<Void, Never>?
+    @ObservationIgnored private var serverSwitchSequence: Int = 0
     private static let maxCachedDashboards = 10
 
     private let store: CredentialStore
@@ -131,6 +133,7 @@ final class AppState {
     private let cacheStore: DashboardCacheStore
     private let credentialVerifier: @Sendable (ServerProfile, CredentialStore) async -> VerifiedServerCredentials
     private let syncCredentialVerifier: @Sendable (ServerProfile, CredentialStore) -> VerifiedServerCredentials
+    private let activeServerWriter: @Sendable (CredentialStore, UUID) async -> Void
 
     var activeServer: ServerProfile? {
         if let activeServerID, let match = servers.first(where: { $0.id == activeServerID }) {
@@ -345,16 +348,27 @@ final class AppState {
         }.value
     }
 
+    nonisolated static func defaultActiveServerWriter(
+        store: CredentialStore,
+        serverID: UUID
+    ) async {
+        await Task.detached(priority: .userInitiated) {
+            store.setActiveServer(id: serverID)
+        }.value
+    }
+
     init(
         store: CredentialStore = .shared,
         cacheStore: DashboardCacheStore = .shared,
         credentialVerifier: (@Sendable (ServerProfile, CredentialStore) async -> VerifiedServerCredentials)? = nil,
-        syncCredentialVerifier: (@Sendable (ServerProfile, CredentialStore) -> VerifiedServerCredentials)? = nil
+        syncCredentialVerifier: (@Sendable (ServerProfile, CredentialStore) -> VerifiedServerCredentials)? = nil,
+        activeServerWriter: (@Sendable (CredentialStore, UUID) async -> Void)? = nil
     ) {
         self.store = store
         self.cacheStore = cacheStore
         self.credentialVerifier = credentialVerifier ?? AppState.defaultCredentialVerifier
         self.syncCredentialVerifier = syncCredentialVerifier ?? AppState.defaultSyncCredentialVerifier
+        self.activeServerWriter = activeServerWriter ?? AppState.defaultActiveServerWriter
         reloadFromStore()
         if let active = activeServer, !active.isDemo, hasToken {
             scheduleCacheHydration(for: active.id)
@@ -373,6 +387,7 @@ final class AppState {
     }
 
     func reloadFromStore(verifyActiveCredentials: Bool = true) {
+        serverSwitchSequence += 1
         servers = store.loadServers()
         activeServerID = store.loadActiveServerID()
         let validIDs = Set(servers.map(\.id))
@@ -1308,6 +1323,7 @@ final class AppState {
             pendingDashboardUID = nil
         }
 
+        serverSwitchSequence += 1
         activeServerID = demoProfile.id
         invalidateInFlightCredentialChecks()
         verifiedConnectionHashByServer[demoProfile.id] = "demo"
@@ -1544,6 +1560,7 @@ final class AppState {
                 activeDashboardUID = nil
                 pendingDashboardUID = nil
             }
+            serverSwitchSequence += 1
             activeServerID = savedProfile.id
             hasToken = true
             favorites = store.loadFavorites(for: savedProfile.id)
@@ -1733,6 +1750,7 @@ final class AppState {
         let previousConnectionHash: String?
         let checkToken: CredentialCheckToken
         let revisionBefore: Int
+        let switchSequence: Int
     }
 
     func selectServerAndTab(serverID: UUID, tab: AppTab) {
@@ -1773,6 +1791,8 @@ final class AppState {
             previousRealServerIDBeforeDemo = nil
         }
 
+        serverSwitchSequence += 1
+        let switchSequence = serverSwitchSequence
         let checkToken = nextCredentialCheckToken(for: serverID)
         let revisionBefore = connectionRevision(for: serverID)
         let previousConnectionHash = verifiedConnectionHashByServer[serverID]
@@ -1802,7 +1822,8 @@ final class AppState {
             removingDemo: removingDemo,
             previousConnectionHash: previousConnectionHash,
             checkToken: checkToken,
-            revisionBefore: revisionBefore
+            revisionBefore: revisionBefore,
+            switchSequence: switchSequence
         )
     }
 
@@ -1811,14 +1832,31 @@ final class AppState {
         let target = pending.target
         let removingDemo = pending.removingDemo
         let previousHash = pending.previousConnectionHash
+        let switchSequence = pending.switchSequence
         let storeRef = store
+        let writer = activeServerWriter
 
-        await Task.detached(priority: .userInitiated) {
+        // Chain persistence tasks strictly in switch submission order and skip superseded
+        // active-server writes so rapid A -> B -> C switches never persist an older selection.
+        let previousPersistence = serverSwitchPersistenceTask
+        let persistenceTask = Task { @MainActor [weak self] in
+            await previousPersistence?.value
+            guard let self else { return }
+            let shouldPersistActive = (self.serverSwitchSequence == switchSequence && self.activeServerID == serverID)
             if removingDemo {
-                storeRef.removeServer(id: ServerProfile.demoServerID)
+                await Task.detached(priority: .userInitiated) {
+                    storeRef.removeServer(id: ServerProfile.demoServerID)
+                }.value
             }
-            storeRef.setActiveServer(id: serverID)
-        }.value
+            if shouldPersistActive {
+                await writer(storeRef, serverID)
+            }
+            if self.serverSwitchSequence == switchSequence {
+                self.serverSwitchPersistenceTask = nil
+            }
+        }
+        serverSwitchPersistenceTask = persistenceTask
+        await persistenceTask.value
 
         let verified: VerifiedServerCredentials
         if target.isDemo {
@@ -1958,6 +1996,7 @@ final class AppState {
 
         if wasActive {
             stopRotation()
+            serverSwitchSequence += 1
             activeServerID = store.loadActiveServerID()
             hasLiveDashboards = false
             if let next = activeServer {
@@ -2656,6 +2695,7 @@ final class AppState {
             store.isICloudSyncEnabled = false
         }
         store.clearAll(includeICloudSecrets: false)
+        serverSwitchSequence += 1
         servers = []
         activeServerID = nil
         hasToken = false

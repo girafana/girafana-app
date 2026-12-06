@@ -4062,6 +4062,183 @@ final class GirafanaTests: XCTestCase {
         XCTAssertNil(sanitized.panelData[6])
         XCTAssertTrue(sanitized.needsRevalidation)
     }
+
+    @MainActor
+    func testRapidServerSwitchesPersistLatestSelectionInOrder() async {
+        let suiteName = "app.girafana.tests.switchorder.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-switchorder-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let serverA = ServerProfile(name: "A", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        let serverB = ServerProfile(name: "B", baseURL: "https://b.example.com", authMethod: .bearerToken)
+        let serverC = ServerProfile(name: "C", baseURL: "https://c.example.com", authMethod: .bearerToken)
+        let serverD = ServerProfile(name: "D", baseURL: "https://d.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(serverA, token: "glsa_a", makeActive: true)
+        credStore.upsertServer(serverB, token: "glsa_b", makeActive: false)
+        credStore.upsertServer(serverC, token: "glsa_c", makeActive: false)
+        credStore.upsertServer(serverD, token: "glsa_d", makeActive: false)
+
+        final class WriteRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var written: [UUID] = []
+            func record(_ id: UUID) { lock.withLock { written.append(id) } }
+            func snapshot() -> [UUID] { lock.withLock { written } }
+        }
+        let recorder = WriteRecorder()
+        let firstWriteGate = AlertTestGate<Void>()
+        let finalWriteDone = expectation(description: "Final server selection persisted")
+
+        let state = AppState(
+            store: credStore,
+            cacheStore: diskStore,
+            activeServerWriter: { store, serverID in
+                if serverID == serverB.id {
+                    await firstWriteGate.pause()
+                }
+                recorder.record(serverID)
+                store.setActiveServer(id: serverID)
+                if serverID == serverD.id {
+                    finalWriteDone.fulfill()
+                }
+            }
+        )
+
+        // Start switch to B and pause its store write mid-flight.
+        let switchB = Task { await state.switchServer(to: serverB.id) }
+        await firstWriteGate.waitUntilPaused()
+
+        // Rapidly switch to C then D synchronously on MainActor while B's write is still paused.
+        state.selectServerAndTab(serverID: serverC.id, tab: .dashboards)
+        state.selectServerAndTab(serverID: serverD.id, tab: .dashboards)
+
+        // Release B's slow write and wait for the final selection (D) to persist.
+        firstWriteGate.resume(returning: ())
+        await switchB.value
+        await fulfillment(of: [finalWriteDone], timeout: 5)
+
+        XCTAssertEqual(state.activeServerID, serverD.id)
+        XCTAssertEqual(credStore.loadActiveServerID(), serverD.id)
+        // B completed first, superseded C was skipped, and D landed last.
+        XCTAssertEqual(recorder.snapshot(), [serverB.id, serverD.id])
+    }
+
+    func testLokiVariableOptionsTimeoutAndLateUIDArrivalKeepRestartArmed() async throws {
+        let promDS = DatasourceRef(type: "prometheus", uid: "prom")
+        let panel = GrafanaPanel(
+            id: 1, title: "CPU", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "up", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let doc = DashboardDocument(
+            uid: "loki-retry",
+            title: "Loki Retry",
+            tags: nil,
+            panels: [panel],
+            templating: TemplatingSection(list: [
+                TemplateVariable(name: "env", label: "Env", type: "query", query: .string("label_values(cluster)"), includeAll: true, allValue: ".+", current: nil),
+                TemplateVariable(name: "pod", label: "Pod", type: "query", query: .string("label_values(pod)"), includeAll: true, allValue: ".+", current: nil),
+            ])
+        )
+        let serverID = UUID()
+        let okData: PanelRenderData = .stat([StatItem(id: "1", label: "CPU", formattedValue: "10%", rawValue: 10, color: .green)])
+
+        // 1. fetchVariableOptions distinguishes partial timeout/error from clean success.
+        let partialFetch = await DashboardDetailView.fetchVariableOptions(
+            queryVars: [("env", "cluster"), ("pod", "pod")]
+        ) { label in
+            if label == "pod" {
+                throw URLError(.timedOut)
+            }
+            return ["prod", "staging"]
+        }
+        XCTAssertFalse(partialFetch.allSucceeded)
+        XCTAssertEqual(partialFetch.options, ["env": ["prod", "staging"]])
+
+        let cleanFetch = await DashboardDetailView.fetchVariableOptions(
+            queryVars: [("env", "cluster"), ("pod", "pod")]
+        ) { label in
+            label == "cluster" ? ["prod", "staging"] : ["api-1", "api-2"]
+        }
+        XCTAssertTrue(cleanFetch.allSucceeded)
+        XCTAssertEqual(cleanFetch.options, ["env": ["prod", "staging"], "pod": ["api-1", "api-2"]])
+
+        // 2. State machine keeps `needsVariableOptionsRestart == true` after timeout or missing Loki UID.
+        var state = DashboardRefreshState()
+        state.applyColdDocument(doc, variables: ["env": ".+", "pod": ".+"], fetchedAt: Date(), connectionHash: "h1", preserveMatchingOptions: false)
+        let req = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        _ = state.applyQueryResults([1: okData], for: req, panels: [panel], serverID: serverID, dashboardUID: "loki-retry", durationMs: 12)
+        XCTAssertTrue(state.needsVariableOptionsRestart)
+
+        // Partial timeout merges succeeded options while keeping restart armed.
+        let partialSnap = state.applyVariableOptionsResult(
+            for: doc,
+            options: partialFetch.options,
+            complete: partialFetch.allSucceeded,
+            serverID: serverID,
+            dashboardUID: "loki-retry"
+        )
+        XCTAssertEqual(state.dynamicVariableOptions, ["env": ["prod", "staging"]])
+        XCTAssertTrue(state.needsVariableOptionsRestart)
+        XCTAssertEqual(partialSnap?.variableOptionsLoaded, false)
+
+        // Subsequent total timeout does not wipe already-fetched options and keeps restart armed.
+        _ = state.applyVariableOptionsResult(
+            for: doc,
+            options: [:],
+            complete: false,
+            serverID: serverID,
+            dashboardUID: "loki-retry"
+        )
+        XCTAssertEqual(state.dynamicVariableOptions, ["env": ["prod", "staging"]])
+        XCTAssertTrue(state.needsVariableOptionsRestart)
+
+        // Complete retry marks options loaded and clears restart flag.
+        let completeSnap = state.applyVariableOptionsResult(
+            for: doc,
+            options: cleanFetch.options,
+            complete: cleanFetch.allSucceeded,
+            serverID: serverID,
+            dashboardUID: "loki-retry"
+        )
+        XCTAssertEqual(state.dynamicVariableOptions, ["env": ["prod", "staging"], "pod": ["api-1", "api-2"]])
+        XCTAssertFalse(state.needsVariableOptionsRestart)
+        XCTAssertEqual(completeSnap?.variableOptionsLoaded, true)
+
+        // Missing Loki UID explicitly re-arms restart when a refresh finds no UID yet.
+        state.markVariableOptionsIncomplete(for: doc)
+        XCTAssertTrue(state.needsVariableOptionsRestart)
+        XCTAssertEqual(state.committedSnapshot?.variableOptionsLoaded, false)
+
+        // Staged incomplete result on a pending document preserves `variableOptionsLoaded == false` after commit.
+        let docV2 = DashboardDocument(
+            uid: "loki-retry",
+            title: "Loki Retry V2",
+            tags: nil,
+            panels: [panel],
+            templating: doc.templating
+        )
+        _ = state.applyVariableOptionsResult(
+            for: docV2,
+            options: ["env": ["prod"]],
+            complete: false,
+            serverID: serverID,
+            dashboardUID: "loki-retry"
+        )
+        let reqV2 = try XCTUnwrap(state.makeQueryRequest(
+            pendingDocument: docV2,
+            pendingVariables: ["env": ".+", "pod": ".+"],
+            pendingDocumentFetchedAt: Date(),
+            pendingDocumentConnectionHash: "h1"
+        ))
+        let committedV2 = try XCTUnwrap(state.applyQueryResults([1: okData], for: reqV2, panels: [panel], serverID: serverID, dashboardUID: "loki-retry", durationMs: 14))
+        XCTAssertEqual(committedV2.dynamicVariableOptions["env"], ["prod"])
+        XCTAssertFalse(committedV2.variableOptionsLoaded)
+        XCTAssertTrue(state.needsVariableOptionsRestart)
+    }
 }
 
 #if os(iOS)
