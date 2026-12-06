@@ -13,6 +13,7 @@ public final class CredentialStore: Sendable {
     private let service: String
     private let suiteName: String?
     private let useKeychain: Bool
+    private let keychainDataReader: (@Sendable (String) -> KeychainLookupResult<Data>)?
 
     // Multi-server storage keys
     private let serversAccount = "grafana-servers-v2"
@@ -60,11 +61,13 @@ public final class CredentialStore: Sendable {
     public init(
         service: String = "app.girafana.shared",
         suiteName: String? = nil,
-        useKeychain: Bool = true
+        useKeychain: Bool = true,
+        keychainDataReader: (@Sendable (String) -> KeychainLookupResult<Data>)? = nil
     ) {
         self.service = service
         self.suiteName = suiteName
         self.useKeychain = useKeychain
+        self.keychainDataReader = keychainDataReader
     }
 
     private struct ServerRegistry: Codable, Sendable {
@@ -72,10 +75,19 @@ public final class CredentialStore: Sendable {
         var activeServerID: UUID?
     }
 
+    public enum KeychainLookupResult<Value: Sendable>: Sendable {
+        case found(Value)
+        case notFound
+        case transientError(OSStatus)
+    }
+
     // MARK: - Keychain Helpers (Shared across App + WidgetKit + optional iCloud Keychain)
 
-    private func loadKeychainData(account: String) -> Data? {
-        guard useKeychain else { return nil }
+    private func loadKeychainDataStatus(account: String) -> KeychainLookupResult<Data> {
+        if let keychainDataReader {
+            return keychainDataReader(account)
+        }
+        guard useKeychain else { return .notFound }
 
         // On macOS, strictly use the Data Protection Keychain (entitlement-based, like iOS)
         // and never touch the legacy "login" keychain so macOS never prompts for the login
@@ -93,8 +105,20 @@ public final class CredentialStore: Sendable {
         #endif
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return data
+        if status == errSecSuccess, let data = result as? Data {
+            return .found(data)
+        }
+        if status == errSecItemNotFound {
+            return .notFound
+        }
+        return .transientError(status)
+    }
+
+    private func loadKeychainData(account: String) -> Data? {
+        if case .found(let data) = loadKeychainDataStatus(account: account) {
+            return data
+        }
+        return nil
     }
 
     @discardableResult
@@ -449,24 +473,40 @@ public final class CredentialStore: Sendable {
         "\(tokenPrefix)\(serverID.uuidString)"
     }
 
-    public func loadToken(for serverID: UUID) -> String? {
+    public func loadTokenStatus(for serverID: UUID) -> KeychainLookupResult<String> {
         let account = tokenAccount(for: serverID)
-        if let data = loadKeychainData(account: account),
-           let token = String(data: data, encoding: .utf8),
-           !token.isEmpty
-        {
+        switch loadKeychainDataStatus(account: account) {
+        case .found(let data):
+            if let token = String(data: data, encoding: .utf8), !token.isEmpty {
+                return .found(token)
+            }
+            return .notFound
+        case .transientError(let status):
+            #if targetEnvironment(simulator) || os(macOS)
+            if let fallback = defaults.string(forKey: account), !fallback.isEmpty {
+                return .found(fallback)
+            }
+            #endif
+            return .transientError(status)
+        case .notFound:
+            if !useKeychain {
+                if let fallback = defaults.string(forKey: account), !fallback.isEmpty {
+                    return .found(fallback)
+                }
+            }
+            #if targetEnvironment(simulator) || os(macOS)
+            if let fallback = defaults.string(forKey: account), !fallback.isEmpty {
+                return .found(fallback)
+            }
+            #endif
+            return .notFound
+        }
+    }
+
+    public func loadToken(for serverID: UUID) -> String? {
+        if case .found(let token) = loadTokenStatus(for: serverID) {
             return token
         }
-        if !useKeychain {
-            if let fallback = defaults.string(forKey: account), !fallback.isEmpty {
-                return fallback
-            }
-        }
-        #if targetEnvironment(simulator) || os(macOS)
-        if let fallback = defaults.string(forKey: account), !fallback.isEmpty {
-            return fallback
-        }
-        #endif
         return nil
     }
 
@@ -523,27 +563,46 @@ public final class CredentialStore: Sendable {
         "\(headersPrefix)\(serverID.uuidString)"
     }
 
-    public func loadCustomHeaders(for serverID: UUID) -> [CustomHTTPHeader] {
+    public func loadCustomHeadersStatus(for serverID: UUID) -> KeychainLookupResult<[CustomHTTPHeader]> {
         let account = headersAccount(for: serverID)
-        if let data = loadKeychainData(account: account),
-           let headers = try? JSONDecoder().decode([CustomHTTPHeader].self, from: data)
-        {
-            return headers
-        }
-        if !useKeychain {
+        switch loadKeychainDataStatus(account: account) {
+        case .found(let data):
+            if let headers = try? JSONDecoder().decode([CustomHTTPHeader].self, from: data) {
+                return .found(headers)
+            }
+            return .notFound
+        case .transientError(let status):
+            #if targetEnvironment(simulator) || os(macOS)
             if let data = defaults.data(forKey: account),
                let headers = try? JSONDecoder().decode([CustomHTTPHeader].self, from: data)
             {
-                return headers
+                return .found(headers)
             }
+            #endif
+            return .transientError(status)
+        case .notFound:
+            if !useKeychain {
+                if let data = defaults.data(forKey: account),
+                   let headers = try? JSONDecoder().decode([CustomHTTPHeader].self, from: data)
+                {
+                    return .found(headers)
+                }
+            }
+            #if targetEnvironment(simulator) || os(macOS)
+            if let data = defaults.data(forKey: account),
+               let headers = try? JSONDecoder().decode([CustomHTTPHeader].self, from: data)
+            {
+                return .found(headers)
+            }
+            #endif
+            return .notFound
         }
-        #if targetEnvironment(simulator) || os(macOS)
-        if let data = defaults.data(forKey: account),
-           let headers = try? JSONDecoder().decode([CustomHTTPHeader].self, from: data)
-        {
+    }
+
+    public func loadCustomHeaders(for serverID: UUID) -> [CustomHTTPHeader] {
+        if case .found(let headers) = loadCustomHeadersStatus(for: serverID) {
             return headers
         }
-        #endif
         return []
     }
 

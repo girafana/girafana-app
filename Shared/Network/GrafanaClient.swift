@@ -3,6 +3,7 @@ import Foundation
 public enum GrafanaError: LocalizedError, Sendable {
     case invalidURL
     case missingCredentials
+    case keychainUnavailable(Int32)
     case httpStatus(Int, String)
     case decodingFailed(String)
 
@@ -13,6 +14,7 @@ public enum GrafanaError: LocalizedError, Sendable {
         switch self {
         case .invalidURL: return "Invalid Grafana server URL."
         case .missingCredentials: return "Sign in to this server in Settings → Servers."
+        case .keychainUnavailable: return "Credentials are temporarily unavailable from Keychain. Try again in a moment."
         case .httpStatus(let code, _):
             if code == 401 || code == 403 {
                 return "Grafana didn’t accept the token or password (HTTP \(code))."
@@ -25,6 +27,7 @@ public enum GrafanaError: LocalizedError, Sendable {
         switch self {
         case .invalidURL: return "Invalid Grafana server URL."
         case .missingCredentials: return "Configure your Grafana URL and credentials in Settings."
+        case .keychainUnavailable: return "Credentials are temporarily unavailable from Keychain. Try again in a moment."
         case .httpStatus(let code, let detail):
             if code == 401 || code == 403 {
                 return "Authentication failed (HTTP \(code)). Check your credentials or reverse-proxy headers."
@@ -102,6 +105,16 @@ private final class ScopedInsecureTLSDelegate: NSObject, URLSessionDelegate, Sen
             return (.performDefaultHandling, nil)
         }
         return (.useCredential, URLCredential(trust: trust))
+    }
+}
+
+public struct AuthenticatedGrafanaClient: Sendable {
+    public let client: GrafanaClient
+    public let connectionHash: String
+
+    public init(client: GrafanaClient, connectionHash: String) {
+        self.client = client
+        self.connectionHash = connectionHash
     }
 }
 
@@ -191,6 +204,17 @@ public actor GrafanaClient {
     }
 
     public static func fromStore(_ store: CredentialStore = .shared, serverID: UUID? = nil) throws -> GrafanaClient {
+        try authenticatedFromStore(store, serverID: serverID).client
+    }
+
+    public static func fromProfile(_ profile: ServerProfile, store: CredentialStore = .shared) throws -> GrafanaClient {
+        try authenticatedFromProfile(profile, store: store).client
+    }
+
+    public static func authenticatedFromStore(
+        _ store: CredentialStore = .shared,
+        serverID: UUID? = nil
+    ) throws -> AuthenticatedGrafanaClient {
         let profile: ServerProfile?
         if let serverID {
             profile = store.server(id: serverID)
@@ -200,41 +224,75 @@ public actor GrafanaClient {
         guard let profile else {
             throw GrafanaError.missingCredentials
         }
-        return try fromProfile(profile, store: store)
+        return try authenticatedFromProfile(profile, store: store)
     }
 
-    public static func fromProfile(_ profile: ServerProfile, store: CredentialStore = .shared) throws -> GrafanaClient {
+    public static func authenticatedFromProfile(
+        _ profile: ServerProfile,
+        store: CredentialStore = .shared
+    ) throws -> AuthenticatedGrafanaClient {
         if profile.isDemo {
-            return .demo()
+            return AuthenticatedGrafanaClient(client: .demo(), connectionHash: "demo")
         }
         guard let url = profile.normalizedBaseURL else {
             throw GrafanaError.missingCredentials
         }
+        let resolvedToken: String?
         let auth: GrafanaAuth
         switch profile.authMethod {
         case .anonymous:
+            resolvedToken = nil
             auth = .anonymous
         case .bearerToken:
-            guard let secret = store.loadToken(for: profile.id), !secret.isEmpty else {
+            switch store.loadTokenStatus(for: profile.id) {
+            case .found(let secret):
+                let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw GrafanaError.missingCredentials }
+                resolvedToken = trimmed
+                auth = .bearer(trimmed)
+            case .notFound:
                 throw GrafanaError.missingCredentials
+            case .transientError(let status):
+                throw GrafanaError.keychainUnavailable(status)
             }
-            auth = .bearer(secret)
         case .basicAuth:
-            guard let secret = store.loadToken(for: profile.id),
-                  !secret.isEmpty,
-                  let username = profile.username?.trimmingCharacters(in: .whitespacesAndNewlines),
+            guard let username = profile.username?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !username.isEmpty else {
                 throw GrafanaError.missingCredentials
             }
-            auth = .basic(username: username, password: secret)
+            switch store.loadTokenStatus(for: profile.id) {
+            case .found(let secret):
+                let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw GrafanaError.missingCredentials }
+                resolvedToken = trimmed
+                auth = .basic(username: username, password: trimmed)
+            case .notFound:
+                throw GrafanaError.missingCredentials
+            case .transientError(let status):
+                throw GrafanaError.keychainUnavailable(status)
+            }
         }
-        let headers = store.loadCustomHeaders(for: profile.id)
-        return GrafanaClient(
+        let headers: [CustomHTTPHeader]
+        switch store.loadCustomHeadersStatus(for: profile.id) {
+        case .found(let loaded):
+            headers = loaded
+        case .notFound:
+            headers = []
+        case .transientError(let status):
+            throw GrafanaError.keychainUnavailable(status)
+        }
+        let client = GrafanaClient(
             baseURL: url,
             auth: auth,
             customHeaders: headers,
             allowInvalidTLS: profile.allowInvalidTLS
         )
+        let hash = ServerProfile.effectiveConnectionHash(
+            profile: profile,
+            token: resolvedToken,
+            customHeaders: headers
+        )
+        return AuthenticatedGrafanaClient(client: client, connectionHash: hash)
     }
 
     // MARK: - Core REST Calls
