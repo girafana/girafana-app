@@ -4,9 +4,9 @@ import Security
 
 public extension ServerProfile {
     /// Secret-free SHA-256 hash of the full effective connection identity: endpoint URL, auth
-    /// method, username, TLS trust setting, secret token, and sorted custom HTTP headers.
-    /// Used in cache keys so snapshots from one endpoint or credential set can never be read by
-    /// another, and saving identical credentials does not invalidate existing caches.
+    /// method, username, TLS trust setting, secret token, and effective HTTP headers after
+    /// case-insensitive last-wins deduplication matching `GrafanaClient.applyRequestHeaders`.
+    /// Uses length-prefixed framing so header names/values can never collide ambiguously.
     static func effectiveConnectionHash(
         profile: ServerProfile,
         token: String?,
@@ -20,24 +20,50 @@ public extension ServerProfile {
         let user = profile.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let trimmedToken = (profile.authMethod == .anonymous ? "" : (token ?? ""))
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let headerPart = customHeaders
-            .filter(\.isValid)
-            .map { "\($0.trimmedName.lowercased())=\($0.trimmedValue)" }
-            .sorted()
-            .joined(separator: "&")
+
+        // Match `GrafanaClient.applyRequestHeaders`: apply valid custom headers in order using
+        // case-insensitive last-wins semantics, then apply Authorization and Accept overrides.
+        var effectiveHeaders: [String: String] = [:]
+        for header in customHeaders where header.isValid {
+            effectiveHeaders[header.trimmedName.lowercased()] = header.trimmedValue
+        }
+        switch profile.authMethod {
+        case .bearerToken:
+            if !trimmedToken.isEmpty {
+                effectiveHeaders["authorization"] = "Bearer \(trimmedToken)"
+            }
+        case .basicAuth:
+            if !user.isEmpty, !trimmedToken.isEmpty {
+                let encoded = Data("\(user):\(trimmedToken)".utf8).base64EncodedString()
+                effectiveHeaders["authorization"] = "Basic \(encoded)"
+            }
+        case .anonymous:
+            break
+        }
+        effectiveHeaders["accept"] = "application/json"
+
+        let sortedHeaders = effectiveHeaders.sorted { $0.key < $1.key }
 
         var hasher = SHA256()
-        for piece in [
-            normalizedURL,
-            profile.authMethod.rawValue,
-            user,
-            profile.allowInvalidTLS ? "1" : "0",
-            trimmedToken,
-            headerPart,
-        ] {
-            hasher.update(data: Data(piece.utf8))
-            hasher.update(data: Data([0]))
+        func feed(_ string: String) {
+            let bytes = Data(string.utf8)
+            var len = UInt64(bytes.count).bigEndian
+            withUnsafeBytes(of: &len) { hasher.update(bufferPointer: $0) }
+            hasher.update(data: bytes)
         }
+
+        feed("v2")
+        feed(normalizedURL)
+        feed(profile.authMethod.rawValue)
+        feed(user)
+        feed(profile.allowInvalidTLS ? "1" : "0")
+        feed(trimmedToken)
+        feed(String(sortedHeaders.count))
+        for (name, value) in sortedHeaders {
+            feed(name)
+            feed(value)
+        }
+
         let digest = hasher.finalize()
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
@@ -61,9 +87,9 @@ public struct CachedDashboardState: Codable, Sendable {
     public var documentFetchedAt: Date
     /// Effective credential+endpoint hash under which this snapshot was captured.
     public var connectionHash: String?
-    /// True when sensitive payloads (such as raw Loki logs or textbox inputs) were stripped before
-    /// disk persistence, signaling the view to revalidate immediately instead of skipping within
-    /// the short freshness window.
+    /// True when sensitive payloads (raw Loki logs or textbox variable values/defaults) were
+    /// stripped before disk persistence, signaling the view to revalidate immediately instead of
+    /// skipping within the short freshness window.
     public var needsRevalidation: Bool
 
     public init(
@@ -118,8 +144,8 @@ public struct CachedDashboardState: Codable, Sendable {
 
     /// Strips raw Loki log payloads and redacts free-text textbox variable values (both in
     /// `variableValues` and in `document.templating.list[].current`) before persisting to disk.
-    /// Marks `needsRevalidation = true` if any log panel payload was stripped so reopening the
-    /// dashboard refreshes logs right away instead of keeping empty log panels for 30 s.
+    /// Marks `needsRevalidation = true` whenever any log panel or textbox value/default was
+    /// redacted so reopening the dashboard refreshes right away instead of skipping for 30 s.
     public func sanitizedForDiskPersistence() -> CachedDashboardState {
         var strippedLogs = false
         let filteredPanels = panelData.filter { _, value in
@@ -136,8 +162,12 @@ public struct CachedDashboardState: Codable, Sendable {
                 .map(\.name)
         )
 
+        var redactedTextbox = false
         var redactedVars = variableValues
         for name in textboxNames {
+            if let existing = redactedVars[name], !existing.isEmpty {
+                redactedTextbox = true
+            }
             redactedVars[name] = ""
         }
 
@@ -145,6 +175,9 @@ public struct CachedDashboardState: Codable, Sendable {
         if let list = document.templating?.list, !textboxNames.isEmpty {
             let cleanList = list.map { v -> TemplateVariable in
                 guard v.type == "textbox" else { return v }
+                if v.current != nil {
+                    redactedTextbox = true
+                }
                 return TemplateVariable(
                     name: v.name,
                     label: v.label,
@@ -178,7 +211,7 @@ public struct CachedDashboardState: Codable, Sendable {
             updatedAt: updatedAt,
             documentFetchedAt: documentFetchedAt,
             connectionHash: connectionHash,
-            needsRevalidation: needsRevalidation || strippedLogs
+            needsRevalidation: needsRevalidation || strippedLogs || redactedTextbox
         )
     }
 }
@@ -207,15 +240,29 @@ public struct CachedServerCatalog: Codable, Sendable {
     }
 }
 
-/// Single-FIFO-queue encrypted disk cache for dashboard catalogs and rendered dashboard snapshots.
+/// Bounded, coalescing single-FIFO-queue encrypted disk cache for dashboard catalogs and rendered
+/// dashboard snapshots.
 ///
 /// Every mutation (`enqueueSave*`, `enqueueClear`, `enqueuePrune`) and every read (`load*`,
-/// `drain`) enters ONE `AsyncStream` FIFO synchronously in submission order and executes serially
-/// off `@MainActor`. Because every snapshot filename is also scoped by `connectionHash` (which
-/// incorporates the server's endpoint, auth, token, and custom headers), stale writes can never
-/// resurrect deleted files and old credentials can never read or overwrite new snapshots.
+/// `drain`) enters ONE FIFO queue synchronously in submission order and executes serially off
+/// `@MainActor`. Repeated fire-and-forget saves for the same key coalesce in place (bounded so
+/// stalled I/O never grows memory unboundedly), and on-disk filenames use an HMAC keyed with the
+/// device-local Keychain cache key so filenames reveal nothing about credentials or Basic Auth
+/// passwords.
 public final class DashboardCacheStore: Sendable {
     public static let shared = DashboardCacheStore()
+
+    private enum SaveKey: Equatable, Sendable {
+        case catalog(serverID: UUID, connectionHash: String)
+        case dashboard(serverID: UUID?, connectionHash: String, uid: String)
+
+        var serverID: UUID? {
+            switch self {
+            case .catalog(let id, _): return id
+            case .dashboard(let id, _, _): return id
+            }
+        }
+    }
 
     private enum Operation: Sendable {
         case saveCatalog(CachedServerCatalog, connectionHash: String, reply: CheckedContinuation<Bool, Never>?)
@@ -226,14 +273,134 @@ public final class DashboardCacheStore: Sendable {
         case clear(serverID: UUID?, reply: CheckedContinuation<Void, Never>?)
         case prune(validServerIDs: Set<UUID>, reply: CheckedContinuation<Void, Never>?)
         case drain(reply: CheckedContinuation<Void, Never>)
+
+        var fireAndForgetSaveKey: SaveKey? {
+            switch self {
+            case .saveCatalog(let catalog, let hash, nil):
+                return .catalog(serverID: catalog.serverID, connectionHash: hash)
+            case .saveDashboard(let snapshot, let hash, nil):
+                return .dashboard(serverID: snapshot.serverID, connectionHash: hash, uid: snapshot.dashboardUID)
+            default:
+                return nil
+            }
+        }
+
+        var isBarrier: Bool {
+            switch self {
+            case .saveCatalog(_, _, nil), .saveDashboard(_, _, nil):
+                return false
+            default:
+                return true
+            }
+        }
     }
 
-    private let continuation: AsyncStream<Operation>.Continuation
+    /// Lock-protected bounded FIFO queue that coalesces redundant fire-and-forget saves per key
+    /// and drops superseded fire-and-forget saves when a clear/prune arrives, while strictly
+    /// preserving FIFO ordering across all barriers (reads, clears, prunes, drains, replied saves).
+    private final class FIFOQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxPendingFireAndForgetSaves: Int
+        private var queue: [Operation] = []
+        private var waiter: CheckedContinuation<Operation?, Never>?
+        private var isFinished = false
+
+        init(maxPendingFireAndForgetSaves: Int) {
+            self.maxPendingFireAndForgetSaves = max(1, maxPendingFireAndForgetSaves)
+        }
+
+        func enqueue(_ op: Operation) {
+            let resumeWaiter: CheckedContinuation<Operation?, Never>? = lock.withLock {
+                guard !isFinished else { return nil }
+                if let waiter {
+                    self.waiter = nil
+                    return waiter
+                }
+
+                if let saveKey = op.fireAndForgetSaveKey {
+                    // Coalesce into an existing fire-and-forget save for the same key if no barrier
+                    // (read, clear, prune, drain, or replied save) separates them.
+                    for idx in stride(from: queue.count - 1, through: 0, by: -1) {
+                        if queue[idx].isBarrier { break }
+                        if queue[idx].fireAndForgetSaveKey == saveKey {
+                            queue[idx] = op
+                            return nil
+                        }
+                    }
+                    // Enforce an upper bound on retained fire-and-forget snapshots during I/O stalls.
+                    // Prefer dropping the oldest fire-and-forget save after the last barrier so pending
+                    // reads keep read-your-own-write ordering.
+                    let pendingSaveCount = queue.reduce(0) { $0 + ($1.fireAndForgetSaveKey != nil ? 1 : 0) }
+                    if pendingSaveCount >= maxPendingFireAndForgetSaves {
+                        let lastBarrierIdx = queue.lastIndex(where: \.isBarrier)
+                        let searchStart = lastBarrierIdx.map { $0 + 1 } ?? 0
+                        if let tailOldest = queue[searchStart...].firstIndex(where: { $0.fireAndForgetSaveKey != nil }) {
+                            queue.remove(at: tailOldest)
+                        } else if let anyOldest = queue.firstIndex(where: { $0.fireAndForgetSaveKey != nil }) {
+                            queue.remove(at: anyOldest)
+                        }
+                    }
+                    queue.append(op)
+                    return nil
+                }
+
+                // A clear supersedes any earlier fire-and-forget saves for that scope after the
+                // last barrier (no read sits between them).
+                if case .clear(let targetServerID, _) = op {
+                    var idx = queue.count - 1
+                    while idx >= 0 {
+                        if queue[idx].isBarrier { break }
+                        if let key = queue[idx].fireAndForgetSaveKey,
+                           targetServerID == nil || key.serverID == targetServerID
+                        {
+                            queue.remove(at: idx)
+                        }
+                        idx -= 1
+                    }
+                }
+
+                queue.append(op)
+                return nil
+            }
+            resumeWaiter?.resume(returning: op)
+        }
+
+        func next() async -> Operation? {
+            await withCheckedContinuation { continuation in
+                let immediate: (hasValue: Bool, value: Operation?) = lock.withLock {
+                    if !queue.isEmpty {
+                        return (true, queue.removeFirst())
+                    }
+                    if isFinished {
+                        return (true, nil)
+                    }
+                    waiter = continuation
+                    return (false, nil)
+                }
+                if immediate.hasValue {
+                    continuation.resume(returning: immediate.value)
+                }
+            }
+        }
+
+        func finish() {
+            let pendingWaiter: CheckedContinuation<Operation?, Never>? = lock.withLock {
+                isFinished = true
+                let w = waiter
+                waiter = nil
+                return w
+            }
+            pendingWaiter?.resume(returning: nil)
+        }
+    }
+
+    private let queue: FIFOQueue
     private let workerTask: Task<Void, Never>
 
     public init(
         directory: URL? = nil,
         maxDiskDashboards: Int = 50,
+        maxPendingSaves: Int = 64,
         encryptionKey: SymmetricKey? = nil
     ) {
         let baseDirectory: URL
@@ -254,8 +421,8 @@ public final class DashboardCacheStore: Sendable {
             resolvedInjectedKey = encryptionKey
         }
 
-        let (stream, continuation) = AsyncStream<Operation>.makeStream(bufferingPolicy: .unbounded)
-        self.continuation = continuation
+        let queue = FIFOQueue(maxPendingFireAndForgetSaves: maxPendingSaves)
+        self.queue = queue
 
         let maxFiles = max(1, maxDiskDashboards)
         self.workerTask = Task.detached(priority: .utility) {
@@ -269,7 +436,7 @@ public final class DashboardCacheStore: Sendable {
             // offline state or Keychain availability.
             engine.removeLegacyPlaintextDirectory()
 
-            for await op in stream {
+            while let op = await queue.next() {
                 switch op {
                 case .saveCatalog(let catalog, let hash, let reply):
                     let ok = engine.saveCatalog(catalog, connectionHash: hash)
@@ -297,26 +464,26 @@ public final class DashboardCacheStore: Sendable {
     }
 
     deinit {
-        continuation.finish()
+        queue.finish()
         workerTask.cancel()
     }
 
     // MARK: - Synchronous Fire-and-Forget FIFO Enqueues (Zero Main-Thread I/O)
 
     public func enqueueSaveCatalog(_ catalog: CachedServerCatalog, connectionHash: String = "default") {
-        continuation.yield(.saveCatalog(catalog, connectionHash: connectionHash, reply: nil))
+        queue.enqueue(.saveCatalog(catalog, connectionHash: connectionHash, reply: nil))
     }
 
     public func enqueueSaveDashboard(_ snapshot: CachedDashboardState, connectionHash: String = "default") {
-        continuation.yield(.saveDashboard(snapshot, connectionHash: connectionHash, reply: nil))
+        queue.enqueue(.saveDashboard(snapshot, connectionHash: connectionHash, reply: nil))
     }
 
     public func enqueueClear(for serverID: UUID? = nil) {
-        continuation.yield(.clear(serverID: serverID, reply: nil))
+        queue.enqueue(.clear(serverID: serverID, reply: nil))
     }
 
     public func enqueuePrune(keepingServerIDs validServerIDs: Set<UUID>) {
-        continuation.yield(.prune(validServerIDs: validServerIDs, reply: nil))
+        queue.enqueue(.prune(validServerIDs: validServerIDs, reply: nil))
     }
 
     // MARK: - Async FIFO Operations (Ordered with All Enqueued Mutations)
@@ -324,20 +491,20 @@ public final class DashboardCacheStore: Sendable {
     @discardableResult
     public func saveCatalog(_ catalog: CachedServerCatalog, connectionHash: String = "default") async -> Bool {
         await withCheckedContinuation { reply in
-            continuation.yield(.saveCatalog(catalog, connectionHash: connectionHash, reply: reply))
+            queue.enqueue(.saveCatalog(catalog, connectionHash: connectionHash, reply: reply))
         }
     }
 
     public func loadCatalog(for serverID: UUID, connectionHash: String = "default") async -> CachedServerCatalog? {
         await withCheckedContinuation { reply in
-            continuation.yield(.loadCatalog(serverID: serverID, connectionHash: connectionHash, reply: reply))
+            queue.enqueue(.loadCatalog(serverID: serverID, connectionHash: connectionHash, reply: reply))
         }
     }
 
     @discardableResult
     public func saveDashboard(_ snapshot: CachedDashboardState, connectionHash: String = "default") async -> Bool {
         await withCheckedContinuation { reply in
-            continuation.yield(.saveDashboard(snapshot, connectionHash: connectionHash, reply: reply))
+            queue.enqueue(.saveDashboard(snapshot, connectionHash: connectionHash, reply: reply))
         }
     }
 
@@ -347,7 +514,7 @@ public final class DashboardCacheStore: Sendable {
         connectionHash: String = "default"
     ) async -> CachedDashboardState? {
         await withCheckedContinuation { reply in
-            continuation.yield(.loadDashboard(uid: uid, serverID: serverID, connectionHash: connectionHash, reply: reply))
+            queue.enqueue(.loadDashboard(uid: uid, serverID: serverID, connectionHash: connectionHash, reply: reply))
         }
     }
 
@@ -357,26 +524,26 @@ public final class DashboardCacheStore: Sendable {
         limit: Int
     ) async -> [CachedDashboardState] {
         await withCheckedContinuation { reply in
-            continuation.yield(.loadRecentDashboards(serverID: serverID, connectionHash: connectionHash, limit: limit, reply: reply))
+            queue.enqueue(.loadRecentDashboards(serverID: serverID, connectionHash: connectionHash, limit: limit, reply: reply))
         }
     }
 
     public func clear(for serverID: UUID? = nil) async {
         await withCheckedContinuation { reply in
-            continuation.yield(.clear(serverID: serverID, reply: reply))
+            queue.enqueue(.clear(serverID: serverID, reply: reply))
         }
     }
 
     public func prune(keepingServerIDs validServerIDs: Set<UUID>) async {
         await withCheckedContinuation { reply in
-            continuation.yield(.prune(validServerIDs: validServerIDs, reply: reply))
+            queue.enqueue(.prune(validServerIDs: validServerIDs, reply: reply))
         }
     }
 
     /// Waits until every operation enqueued before this call has finished executing.
     public func drain() async {
         await withCheckedContinuation { reply in
-            continuation.yield(.drain(reply: reply))
+            queue.enqueue(.drain(reply: reply))
         }
     }
 
@@ -392,6 +559,10 @@ public final class DashboardCacheStore: Sendable {
         private let injectedKey: SymmetricKey?
         private var cachedKey: SymmetricKey?
         private var directoryReady = false
+        /// Monotonic per-process access/write sequence used as a deterministic tie-breaker
+        /// alongside file modification dates during LRU eviction and recent-dashboard loading.
+        private var accessSequenceCounter: UInt64 = 0
+        private var accessSequenceByFile: [String: UInt64] = [:]
 
         init(
             baseDirectory: URL,
@@ -427,6 +598,11 @@ public final class DashboardCacheStore: Sendable {
             return decoder
         }
 
+        private func recordAccess(for url: URL) {
+            accessSequenceCounter &+= 1
+            accessSequenceByFile[url.lastPathComponent] = accessSequenceCounter
+        }
+
         func removeLegacyPlaintextDirectory() {
             guard let legacyPlaintextDirectory else { return }
             let fm = FileManager.default
@@ -437,7 +613,7 @@ public final class DashboardCacheStore: Sendable {
 
         func loadCatalog(for serverID: UUID, connectionHash: String) -> CachedServerCatalog? {
             guard let key = resolveEncryptionKey() else { return nil }
-            let url = catalogURL(for: serverID, connectionHash: connectionHash)
+            let url = catalogURL(for: serverID, connectionHash: connectionHash, using: key)
             guard let ciphertext = try? Data(contentsOf: url) else { return nil }
             guard let plaintext = decrypt(ciphertext, using: key),
                   let catalog = try? Self.makeDecoder().decode(CachedServerCatalog.self, from: plaintext)
@@ -449,8 +625,7 @@ public final class DashboardCacheStore: Sendable {
         }
 
         func saveCatalog(_ catalog: CachedServerCatalog, connectionHash: String) -> Bool {
-            guard let key = resolveEncryptionKey() else { return false }
-            ensureDirectory()
+            guard let key = resolveEncryptionKey(), ensureDirectory() else { return false }
             var stamped = catalog
             if stamped.connectionHash != connectionHash {
                 stamped = CachedServerCatalog(
@@ -464,41 +639,48 @@ public final class DashboardCacheStore: Sendable {
             guard let plaintext = try? Self.makeEncoder().encode(stamped),
                   let ciphertext = encrypt(plaintext, using: key)
             else { return false }
-            let url = catalogURL(for: catalog.serverID, connectionHash: connectionHash)
+            let url = catalogURL(for: catalog.serverID, connectionHash: connectionHash, using: key)
             return writeProtected(ciphertext, to: url)
         }
 
         func loadDashboard(uid: String, serverID: UUID?, connectionHash: String) -> CachedDashboardState? {
             guard let key = resolveEncryptionKey() else { return nil }
-            let url = dashboardURL(uid: uid, serverID: serverID, connectionHash: connectionHash)
+            let url = dashboardURL(uid: uid, serverID: serverID, connectionHash: connectionHash, using: key)
             guard let ciphertext = try? Data(contentsOf: url) else { return nil }
             guard let plaintext = decrypt(ciphertext, using: key),
                   let snapshot = try? Self.makeDecoder().decode(CachedDashboardState.self, from: plaintext)
             else {
                 try? FileManager.default.removeItem(at: url)
+                accessSequenceByFile.removeValue(forKey: url.lastPathComponent)
                 return nil
             }
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+            recordAccess(for: url)
             return snapshot
         }
 
         func saveDashboard(_ snapshot: CachedDashboardState, connectionHash: String) -> Bool {
-            guard let key = resolveEncryptionKey() else { return false }
-            ensureDirectory()
+            guard let key = resolveEncryptionKey(), ensureDirectory() else { return false }
             var sanitized = snapshot.sanitizedForDiskPersistence()
             sanitized.connectionHash = connectionHash
             guard let plaintext = try? Self.makeEncoder().encode(sanitized),
                   let ciphertext = encrypt(plaintext, using: key)
             else { return false }
-            let url = dashboardURL(uid: snapshot.dashboardUID, serverID: snapshot.serverID, connectionHash: connectionHash)
+            let url = dashboardURL(
+                uid: snapshot.dashboardUID,
+                serverID: snapshot.serverID,
+                connectionHash: connectionHash,
+                using: key
+            )
             guard writeProtected(ciphertext, to: url) else { return false }
+            recordAccess(for: url)
             pruneExcessDashboardFiles()
             return true
         }
 
         func loadRecentDashboards(for serverID: UUID, connectionHash: String, limit: Int) -> [CachedDashboardState] {
             guard limit > 0, let key = resolveEncryptionKey() else { return [] }
-            let prefix = "dash_\(serverToken(for: serverID))_\(safeHashToken(connectionHash))_"
+            let prefix = "dash_\(serverToken(for: serverID))_\(keyedHashToken(for: connectionHash, using: key))_"
             let fm = FileManager.default
             guard let entries = try? fm.contentsOfDirectory(
                 at: baseDirectory,
@@ -508,13 +690,9 @@ public final class DashboardCacheStore: Sendable {
                 return []
             }
 
-            let matching = entries
-                .filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "cache" }
-                .sorted { lhs, rhs in
-                    let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                    let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                    return lDate > rDate
-                }
+            let matching = sortMostRecentFirst(
+                entries.filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "cache" }
+            )
 
             let decoder = Self.makeDecoder()
             var loaded: [CachedDashboardState] = []
@@ -526,6 +704,7 @@ public final class DashboardCacheStore: Sendable {
                 else {
                     // Remove undecryptable or corrupted cache files instead of leaving them behind.
                     try? fm.removeItem(at: url)
+                    accessSequenceByFile.removeValue(forKey: url.lastPathComponent)
                     continue
                 }
                 if loaded.count < limit {
@@ -549,12 +728,14 @@ public final class DashboardCacheStore: Sendable {
                     let name = url.lastPathComponent
                     if name.hasPrefix(catalogPrefix) || name.hasPrefix(dashPrefix) {
                         try? fm.removeItem(at: url)
+                        accessSequenceByFile.removeValue(forKey: name)
                     }
                 }
             } else {
                 for url in entries {
                     try? fm.removeItem(at: url)
                 }
+                accessSequenceByFile.removeAll()
             }
         }
 
@@ -572,6 +753,7 @@ public final class DashboardCacheStore: Sendable {
                         let token = String(rest[..<sep])
                         if !validTokens.contains(token) {
                             try? fm.removeItem(at: url)
+                            accessSequenceByFile.removeValue(forKey: name)
                         }
                     }
                 } else if name.hasPrefix("dash_") {
@@ -580,6 +762,7 @@ public final class DashboardCacheStore: Sendable {
                         let token = String(rest[..<sep])
                         if token != "default" && !validTokens.contains(token) {
                             try? fm.removeItem(at: url)
+                            accessSequenceByFile.removeValue(forKey: name)
                         }
                     }
                 }
@@ -668,56 +851,98 @@ public final class DashboardCacheStore: Sendable {
         }
 
         private func writeProtected(_ data: Data, to url: URL) -> Bool {
-            do {
+            func performWrite() throws {
                 #if os(macOS)
                 try data.write(to: url, options: [.atomic])
                 #else
                 try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 #endif
                 try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
+            do {
+                try performWrite()
                 return true
             } catch {
-                return false
+                // The OS may purge Caches/ on a long-running device (e.g. tvOS wallboard);
+                // recreate the cache directory and retry once.
+                directoryReady = false
+                guard ensureDirectory() else { return false }
+                do {
+                    try performWrite()
+                    return true
+                } catch {
+                    return false
+                }
             }
         }
 
         // MARK: - Directory & Filenames
 
-        private func ensureDirectory() {
-            guard !directoryReady else { return }
+        @discardableResult
+        private func ensureDirectory() -> Bool {
+            if directoryReady { return true }
             let fm = FileManager.default
-            try? fm.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
-            var dirURL = baseDirectory
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try? dirURL.setResourceValues(values)
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: baseDirectory.path)
-            directoryReady = true
+            do {
+                try fm.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+                var dirURL = baseDirectory
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try? dirURL.setResourceValues(values)
+                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: baseDirectory.path)
+                directoryReady = true
+                return true
+            } catch {
+                directoryReady = false
+                return false
+            }
         }
 
         private func serverToken(for serverID: UUID?) -> String {
             serverID?.uuidString ?? "default"
         }
 
-        private func safeHashToken(_ raw: String) -> String {
-            let cleaned = raw.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
-            return cleaned.isEmpty ? "default" : cleaned
+        /// Derives a keyed HMAC-SHA256 filename token using the device-local Keychain cache key so
+        /// filenames on disk cannot be used for offline credential guessing (e.g. Basic Auth passwords).
+        private func keyedHashToken(for connectionHash: String, using key: SymmetricKey) -> String {
+            let mac = HMAC<SHA256>.authenticationCode(for: Data(connectionHash.utf8), using: key)
+            return Data(mac).prefix(16).map { String(format: "%02x", $0) }.joined()
         }
 
-        private func catalogURL(for serverID: UUID, connectionHash: String) -> URL {
+        private func catalogURL(for serverID: UUID, connectionHash: String, using key: SymmetricKey) -> URL {
             baseDirectory.appendingPathComponent(
-                "catalog_\(serverToken(for: serverID))_\(safeHashToken(connectionHash)).cache",
+                "catalog_\(serverToken(for: serverID))_\(keyedHashToken(for: connectionHash, using: key)).cache",
                 isDirectory: false
             )
         }
 
-        private func dashboardURL(uid: String, serverID: UUID?, connectionHash: String) -> URL {
+        private func dashboardURL(
+            uid: String,
+            serverID: UUID?,
+            connectionHash: String,
+            using key: SymmetricKey
+        ) -> URL {
             let digest = SHA256.hash(data: Data(uid.utf8))
             let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
             return baseDirectory.appendingPathComponent(
-                "dash_\(serverToken(for: serverID))_\(safeHashToken(connectionHash))_\(hex).cache",
+                "dash_\(serverToken(for: serverID))_\(keyedHashToken(for: connectionHash, using: key))_\(hex).cache",
                 isDirectory: false
             )
+        }
+
+        private func sortMostRecentFirst(_ urls: [URL]) -> [URL] {
+            urls.sorted { lhs, rhs in
+                let lSeq = accessSequenceByFile[lhs.lastPathComponent]
+                let rSeq = accessSequenceByFile[rhs.lastPathComponent]
+                if lSeq != nil || rSeq != nil {
+                    let lVal = lSeq ?? 0
+                    let rVal = rSeq ?? 0
+                    if lVal != rVal { return lVal > rVal }
+                }
+                let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if lDate != rDate { return lDate > rDate }
+                return lhs.lastPathComponent > rhs.lastPathComponent
+            }
         }
 
         private func pruneExcessDashboardFiles() {
@@ -734,13 +959,10 @@ public final class DashboardCacheStore: Sendable {
             }
             guard dashFiles.count > maxDiskDashboards else { return }
 
-            let sorted = dashFiles.sorted { lhs, rhs in
-                let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return lDate > rDate
-            }
+            let sorted = sortMostRecentFirst(dashFiles)
             for stale in sorted.dropFirst(maxDiskDashboards) {
                 try? fm.removeItem(at: stale)
+                accessSequenceByFile.removeValue(forKey: stale.lastPathComponent)
             }
         }
     }

@@ -115,6 +115,7 @@ final class AppState {
     @ObservationIgnored private var serverCatalogCache: [UUID: CachedServerCatalog] = [:]
     @ObservationIgnored private var liveCatalogRevisionByServer: [UUID: Int] = [:]
     @ObservationIgnored private var verifiedConnectionHashByServer: [UUID: String] = [:]
+    @ObservationIgnored private var credentialCheckToken: Int = 0
     @ObservationIgnored private var cacheHydrationTask: Task<Void, Never>?
     private static let maxCachedDashboards = 10
 
@@ -450,6 +451,15 @@ final class AppState {
         await task.value
     }
 
+    private func nextCredentialCheckToken() -> Int {
+        credentialCheckToken += 1
+        return credentialCheckToken
+    }
+
+    private func invalidateInFlightCredentialChecks() {
+        credentialCheckToken += 1
+    }
+
     /// Re-checks the active server's Keychain token and custom proxy headers off `@MainActor`.
     /// Catches credential-only changes arriving through iCloud Keychain (which do not fire
     /// `NSUbiquitousKeyValueStore` profile changes) so stale caches are invalidated immediately.
@@ -458,9 +468,14 @@ final class AppState {
         let targetID = active.id
         let previousHash = verifiedConnectionHashByServer[targetID]
         let hadToken = hasToken
+        let revisionBefore = connectionRevision(for: targetID)
+        let checkToken = nextCredentialCheckToken()
 
         let verified = await credentialVerifier(active, store)
         guard activeServerID == targetID,
+              credentialCheckToken == checkToken,
+              connectionRevision(for: targetID) == revisionBefore,
+              verifiedConnectionHashByServer[targetID] == previousHash,
               servers.contains(where: { $0.id == targetID })
         else { return }
 
@@ -511,6 +526,7 @@ final class AppState {
     }
 
     private func applyICloudSyncResult(previousActiveID: UUID?) {
+        invalidateInFlightCredentialChecks()
         let wasConfigured = isConfigured
         let previousHashes = verifiedConnectionHashByServer
         let previousProfilesByID = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
@@ -671,6 +687,15 @@ final class AppState {
 
     func cachedDashboard(for dashboardUID: String, serverID: UUID? = nil) -> CachedDashboardState? {
         let targetServerID = serverID ?? activeServerID
+        // Inactive real servers must go through the async credential gate (`loadCachedDashboard`)
+        // so changed or revoked Keychain credentials never render a stale RAM snapshot on frame 0.
+        if let targetServerID,
+           targetServerID != activeServerID,
+           let profile = servers.first(where: { $0.id == targetServerID }),
+           !profile.isDemo
+        {
+            return nil
+        }
         guard let connHash = resolvedConnectionHash(for: targetServerID) else { return nil }
         let key = dashboardCacheKey(for: dashboardUID, serverID: targetServerID, connectionHash: connHash)
         return dashboardCache[key]
@@ -1092,6 +1117,7 @@ final class AppState {
         }
 
         activeServerID = demoProfile.id
+        invalidateInFlightCredentialChecks()
         verifiedConnectionHashByServer[demoProfile.id] = "demo"
         hasToken = true
         favorites = store.loadFavorites(for: demoProfile.id)
@@ -1295,6 +1321,7 @@ final class AppState {
             customHeaders: cleanedHeaders
         )
         store.upsertServer(savedProfile, token: cleanSecret, customHeaders: cleanedHeaders, makeActive: makeActive)
+        invalidateInFlightCredentialChecks()
         verifiedConnectionHashByServer[savedProfile.id] = newHash
         if previousHash != newHash {
             clearDashboardCache(for: savedProfile.id)
@@ -1438,6 +1465,7 @@ final class AppState {
             store.saveCustomHeaders(headers, for: id)
         }
         // Invalidate cached snapshots only when the effective credentials or headers changed.
+        invalidateInFlightCredentialChecks()
         let newHash = computeEffectiveConnectionHashSync(for: current)
         if let newHash {
             verifiedConnectionHashByServer[id] = newHash
@@ -1483,6 +1511,8 @@ final class AppState {
         let target: ServerProfile
         let removingDemo: Bool
         let previousConnectionHash: String?
+        let checkToken: Int
+        let revisionBefore: Int
     }
 
     func selectServerAndTab(serverID: UUID, tab: AppTab) {
@@ -1523,6 +1553,8 @@ final class AppState {
             previousRealServerIDBeforeDemo = nil
         }
 
+        let checkToken = nextCredentialCheckToken()
+        let revisionBefore = connectionRevision(for: serverID)
         let previousConnectionHash = verifiedConnectionHashByServer[serverID]
         activeServerID = serverID
         if target.isDemo {
@@ -1548,7 +1580,9 @@ final class AppState {
         return PendingServerSwitch(
             target: target,
             removingDemo: removingDemo,
-            previousConnectionHash: previousConnectionHash
+            previousConnectionHash: previousConnectionHash,
+            checkToken: checkToken,
+            revisionBefore: revisionBefore
         )
     }
 
@@ -1573,7 +1607,11 @@ final class AppState {
             verified = await credentialVerifier(target, store)
         }
 
-        guard activeServerID == serverID else { return }
+        guard activeServerID == serverID,
+              credentialCheckToken == pending.checkToken,
+              connectionRevision(for: serverID) == pending.revisionBefore,
+              servers.contains(where: { $0.id == serverID })
+        else { return }
 
         if verified.hasCredentials, let newHash = verified.connectionHash {
             if let previousHash, previousHash != newHash {
@@ -1618,6 +1656,7 @@ final class AppState {
     }
 
     func updateServerMetadata(_ profile: ServerProfile, customHeaders: [CustomHTTPHeader]? = nil) {
+        invalidateInFlightCredentialChecks()
         let previous = servers.first(where: { $0.id == profile.id })
         let previousHash: String? = previous.flatMap {
             verifiedConnectionHashByServer[$0.id] ?? computeEffectiveConnectionHashSync(for: $0)
@@ -1656,6 +1695,7 @@ final class AppState {
     }
 
     func deleteServer(id: UUID) async {
+        invalidateInFlightCredentialChecks()
         let wasActive = (activeServerID == id)
         store.removeServer(id: id)
         syncEngine.recordServerRemoval(id: id)
@@ -1738,12 +1778,32 @@ final class AppState {
         }
     }
 
+    private nonisolated static func fetchCatalog(
+        client: GrafanaClient
+    ) async throws -> (
+        dashboards: [DashboardSummary],
+        datasources: [DatasourceInfo],
+        prometheusUIDs: [String],
+        defaultLokiUID: String?
+    ) {
+        async let fetchedDashboards = client.listDashboards()
+        async let fetchedDatasources = client.listDatasources()
+        let (dashes, sources) = try await (fetchedDashboards, fetchedDatasources)
+        let sorted = dashes.sorted {
+            $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+        }
+        let promUIDs = sources.filter { $0.type == "prometheus" }.map(\.uid)
+        let lokiUID = sources.first(where: { $0.type == "loki" })?.uid
+        return (sorted, sources, promUIDs, lokiUID)
+    }
+
     func refreshAll() async {
         guard isConfigured, let targetServerID = activeServerID else { return }
         activeRefreshTask?.cancel()
         activeRefreshGeneration += 1
         let generation = activeRefreshGeneration
         let expectedRevision = connectionRevision(for: targetServerID)
+        let expectedHash = resolvedConnectionHash(for: targetServerID)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -1757,32 +1817,19 @@ final class AppState {
                 let client = try await self.makeClientAsync(for: targetServerID)
                 guard !Task.isCancelled,
                       self.activeServerID == targetServerID,
-                      self.connectionRevision(for: targetServerID) == expectedRevision
+                      self.connectionRevision(for: targetServerID) == expectedRevision,
+                      self.resolvedConnectionHash(for: targetServerID) == expectedHash
                 else { return }
 
-                // Fetch, sort, and derive datasource indices entirely off `@MainActor`.
-                let fetched = try await Task.detached(priority: .userInitiated) { () async throws -> (
-                    dashboards: [DashboardSummary],
-                    datasources: [DatasourceInfo],
-                    prometheusUIDs: [String],
-                    defaultLokiUID: String?
-                ) in
-                    async let fetchedDashboards = client.listDashboards()
-                    async let fetchedDatasources = client.listDatasources()
-                    let (dashes, sources) = try await (fetchedDashboards, fetchedDatasources)
-                    let sorted = dashes.sorted {
-                        $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
-                    }
-                    let promUIDs = sources.filter { $0.type == "prometheus" }.map(\.uid)
-                    let lokiUID = sources.first(where: { $0.type == "loki" })?.uid
-                    return (sorted, sources, promUIDs, lokiUID)
-                }.value
+                // Fetch, sort, and derive datasource indices off `@MainActor` with structured cancellation.
+                let fetched = try await Self.fetchCatalog(client: client)
 
-                // Guard against server switch, connection change, or newer refresh while in flight
+                // Guard against server switch, connection/credential change, or newer refresh while in flight.
                 guard !Task.isCancelled,
                       self.activeServerID == targetServerID,
                       self.activeRefreshGeneration == generation,
-                      self.connectionRevision(for: targetServerID) == expectedRevision
+                      self.connectionRevision(for: targetServerID) == expectedRevision,
+                      self.resolvedConnectionHash(for: targetServerID) == expectedHash
                 else { return }
 
                 let now = Date()
@@ -1802,17 +1849,13 @@ final class AppState {
                     updatedAt: now
                 )
                 self.cachedPrometheusUIDsByServer[targetServerID] = fetched.prometheusUIDs
-                if var current = self.activeServer, current.defaultLokiUID == nil,
-                   let loki = fetched.defaultLokiUID
+                if let loki = fetched.defaultLokiUID,
+                   let idx = self.servers.firstIndex(where: { $0.id == targetServerID }),
+                   self.servers[idx].defaultLokiUID == nil,
+                   self.connectionRevision(for: targetServerID) == expectedRevision
                 {
-                    current.defaultLokiUID = loki
-                    let updated = current
-                    let storeRef = self.store
-                    Task.detached(priority: .utility) {
-                        storeRef.upsertServer(updated, makeActive: false)
-                    }
-                    if let idx = self.servers.firstIndex(where: { $0.id == updated.id }) {
-                        self.servers[idx] = updated
+                    if self.store.updateDefaultLokiUIDIfUnset(loki, for: targetServerID) {
+                        self.servers[idx].defaultLokiUID = loki
                     }
                 }
                 self.lastError = nil
@@ -2359,6 +2402,7 @@ final class AppState {
     }
 
     func signOut(disableICloudSync: Bool = true) {
+        invalidateInFlightCredentialChecks()
         cacheHydrationTask?.cancel()
         cacheHydrationTask = nil
         activeRefreshTask?.cancel()

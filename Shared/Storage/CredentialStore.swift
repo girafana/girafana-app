@@ -323,6 +323,21 @@ public final class CredentialStore: Sendable {
         saveRegistry(registry)
     }
 
+    /// Updates only `defaultLokiUID` on an existing server profile if it is still unset.
+    /// Never resurrects a deleted server, never overwrites edited fields, and never changes `activeServerID`.
+    @discardableResult
+    public func updateDefaultLokiUIDIfUnset(_ lokiUID: String, for serverID: UUID) -> Bool {
+        var registry = loadRegistry()
+        guard let idx = registry.servers.firstIndex(where: { $0.id == serverID }),
+              registry.servers[idx].defaultLokiUID == nil
+        else {
+            return false
+        }
+        registry.servers[idx].defaultLokiUID = lokiUID
+        saveRegistry(registry)
+        return true
+    }
+
     public func removeServer(id: UUID) {
         var registry = loadRegistry()
         registry.servers.removeAll { $0.id == id }

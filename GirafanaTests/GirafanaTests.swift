@@ -1948,14 +1948,13 @@ final class GirafanaTests: XCTestCase {
             )
         }
 
-        // Save 4 snapshots with a 3-file disk cap; oldest file should be pruned.
+        // Save 4 snapshots with a 3-file disk cap (no sleeps — deterministic monotonic tie-breaker).
         for i in 0..<4 {
             await store.saveDashboard(makeSnapshot(uid: "d\(i)", serverID: serverA))
-            try? await Task.sleep(for: .milliseconds(25))
         }
         let recent = await store.loadRecentDashboards(for: serverA, limit: 10)
         XCTAssertEqual(recent.count, 3)
-        XCTAssertTrue(recent.contains(where: { $0.dashboardUID == "d3" }))
+        XCTAssertEqual(recent.map(\.dashboardUID), ["d3", "d2", "d1"])
 
         // Server-scoped pruning removes serverB while preserving serverA.
         await store.saveDashboard(makeSnapshot(uid: "other", serverID: serverB))
@@ -2189,9 +2188,12 @@ final class GirafanaTests: XCTestCase {
         let saved = await store.saveDashboard(snapshot, connectionHash: "h-sec")
         XCTAssertTrue(saved)
 
-        // Raw bytes on disk must be encrypted (no plaintext title, token, or textbox filter).
+        // Raw bytes on disk must be encrypted (no plaintext title, token, or textbox filter) AND
+        // filenames must use a keyed HMAC rather than embedding the unkeyed connectionHash.
         let files = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
         XCTAssertEqual(files.count, 1)
+        let savedFilename = files[0].lastPathComponent
+        XCTAssertFalse(savedFilename.contains("h-sec"))
         let rawBytes = try Data(contentsOf: files[0])
         let rawText = String(decoding: rawBytes, as: UTF8.self)
         XCTAssertFalse(rawText.contains("Sensitive Ops Dashboard"))
@@ -2213,13 +2215,224 @@ final class GirafanaTests: XCTestCase {
         XCTAssertNil(textboxVar?.current)
         XCTAssertEqual(decoded.documentFetchedAt, Date(timeIntervalSince1970: 1_699_999_000))
 
+        // Redacting ONLY a textbox (with zero log panels) must still set needsRevalidation = true.
+        let textboxOnlySnapshot = CachedDashboardState(
+            serverID: serverID,
+            dashboardUID: "textbox-only",
+            document: doc,
+            panelData: [1: .stat([StatItem(id: "ok", label: "Up", formattedValue: "1", rawValue: 1, color: .green)])],
+            variableValues: ["query": "secret-only-textbox", "env": "prod"],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 15,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        XCTAssertTrue(textboxOnlySnapshot.sanitizedForDiskPersistence().needsRevalidation)
+
         // Bulk hydration removes undecryptable/corrupted cache files instead of leaving them behind.
-        let corruptedURL = tempDir.appendingPathComponent("dash_\(serverID.uuidString)_h-sec_corrupted00000000.cache")
+        let parts = savedFilename.split(separator: "_", omittingEmptySubsequences: false)
+        XCTAssertEqual(parts.count, 4)
+        let corruptedFilename = "\(parts[0])_\(parts[1])_\(parts[2])_corrupted00000000.cache"
+        let corruptedURL = tempDir.appendingPathComponent(corruptedFilename)
         try Data("not-valid-aes-gcm".utf8).write(to: corruptedURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: corruptedURL.path))
         let hydrated = await store.loadRecentDashboards(for: serverID, connectionHash: "h-sec", limit: 10)
         XCTAssertEqual(hydrated.map(\.dashboardUID), ["ops"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: corruptedURL.path))
+    }
+
+    func testEffectiveConnectionHashIsUnambiguousAndMatchesLastWinsHeaders() {
+        let profile = ServerProfile(name: "Prod", baseURL: "https://grafana.example.com", authMethod: .bearerToken)
+
+        // Delimiter ambiguity check: `X-Auth: a&x-scope=b` vs `X-Auth: a` + `X-Scope: b`.
+        let hashSingle = ServerProfile.effectiveConnectionHash(
+            profile: profile,
+            token: "tok",
+            customHeaders: [CustomHTTPHeader(name: "X-Auth", value: "a&x-scope=b")]
+        )
+        let hashSplit = ServerProfile.effectiveConnectionHash(
+            profile: profile,
+            token: "tok",
+            customHeaders: [
+                CustomHTTPHeader(name: "X-Auth", value: "a"),
+                CustomHTTPHeader(name: "X-Scope", value: "b"),
+            ]
+        )
+        XCTAssertNotEqual(hashSingle, hashSplit)
+
+        // Last-wins duplicate header semantics matching `GrafanaClient.applyRequestHeaders`.
+        let hashViewerThenAdmin = ServerProfile.effectiveConnectionHash(
+            profile: profile,
+            token: "tok",
+            customHeaders: [
+                CustomHTTPHeader(name: "X-Role", value: "viewer"),
+                CustomHTTPHeader(name: "X-Role", value: "admin"),
+            ]
+        )
+        let hashAdminThenViewer = ServerProfile.effectiveConnectionHash(
+            profile: profile,
+            token: "tok",
+            customHeaders: [
+                CustomHTTPHeader(name: "X-Role", value: "admin"),
+                CustomHTTPHeader(name: "X-Role", value: "viewer"),
+            ]
+        )
+        let hashAdminOnly = ServerProfile.effectiveConnectionHash(
+            profile: profile,
+            token: "tok",
+            customHeaders: [CustomHTTPHeader(name: "x-role", value: "admin")]
+        )
+        XCTAssertNotEqual(hashViewerThenAdmin, hashAdminThenViewer)
+        XCTAssertEqual(hashViewerThenAdmin, hashAdminOnly)
+    }
+
+    @MainActor
+    func testStaleForegroundCredentialVerifierDoesNotOverwriteNewerCredentials() async throws {
+        let suiteName = "app.girafana.tests.stalefg.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-stalefg-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let server = ServerProfile(name: "Prod", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(server, token: "glsa_A", customHeaders: [CustomHTTPHeader(name: "X-Role", value: "a")], makeActive: true)
+
+        let hashB = ServerProfile.effectiveConnectionHash(
+            profile: server,
+            token: "glsa_B",
+            customHeaders: [CustomHTTPHeader(name: "X-Role", value: "b")]
+        )
+        let gate = AlertTestGate<VerifiedServerCredentials>()
+        let state = AppState(store: credStore, cacheStore: diskStore) { _, _ in
+            await gate.pause()
+        }
+
+        // Start foreground check (simulating it reading credentials B and suspending).
+        let fgTask = Task {
+            await state.refreshActiveServerConnectionHashIfNeeded()
+        }
+        await gate.waitUntilPaused()
+
+        // Meanwhile, the user saves credentials/headers C and caches a dashboard under C.
+        state.updateServerMetadata(server, customHeaders: [CustomHTTPHeader(name: "X-Role", value: "c")])
+        let hashC = try XCTUnwrap(state.resolvedConnectionHash(for: server.id))
+        let revC = state.connectionRevision(for: server.id)
+        let snapC = CachedDashboardState(
+            serverID: server.id,
+            dashboardUID: "fresh-c",
+            document: DashboardDocument(uid: "fresh-c", title: "Fresh C", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date()
+        )
+        state.cacheDashboard(snapC, expectedRevision: revC)
+        XCTAssertNotNil(state.cachedDashboard(for: "fresh-c", serverID: server.id))
+
+        // Stale foreground verifier now resumes with B: must be dropped without overwriting C.
+        gate.resume(returning: VerifiedServerCredentials(hasCredentials: true, connectionHash: hashB))
+        await fgTask.value
+
+        XCTAssertEqual(state.resolvedConnectionHash(for: server.id), hashC)
+        XCTAssertEqual(state.connectionRevision(for: server.id), revC)
+        XCTAssertNotNil(state.cachedDashboard(for: "fresh-c", serverID: server.id))
+    }
+
+    @MainActor
+    func testPinnedDashboardForInactiveServerDoesNotBypassCredentialGateOnRAMHit() async {
+        let suiteName = "app.girafana.tests.pinnedgate.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-pinnedgate-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let serverA = ServerProfile(name: "A", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        let serverB = ServerProfile(name: "B", baseURL: "https://b.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(serverA, token: "glsa_a", makeActive: false)
+        credStore.upsertServer(serverB, token: "glsa_b", makeActive: true)
+
+        let state = AppState(store: credStore, cacheStore: diskStore)
+        let snapB = CachedDashboardState(
+            serverID: serverB.id,
+            dashboardUID: "b-pinned",
+            document: DashboardDocument(uid: "b-pinned", title: "Server B Pinned", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date()
+        )
+        // Warm server B in RAM while active.
+        state.cacheDashboard(snapB)
+        XCTAssertNotNil(state.cachedDashboard(for: "b-pinned", serverID: serverB.id))
+
+        // Switch to server A so server B is now inactive while still warm in RAM.
+        await state.switchServer(to: serverA.id)
+
+        // Synchronous read for inactive server B must return nil (forces async credential gate).
+        XCTAssertNil(state.cachedDashboard(for: "b-pinned", serverID: serverB.id))
+
+        // While server B's credentials remain valid, async gate verifies Keychain and returns RAM hit.
+        let validAsyncHit = await state.loadCachedDashboard(for: "b-pinned", serverID: serverB.id)
+        XCTAssertEqual(validAsyncHit?.document.title, "Server B Pinned")
+
+        // Delete server B's token in Keychain while A is active: both sync AND async reads must reject.
+        credStore.deleteToken(for: serverB.id)
+        XCTAssertNil(state.cachedDashboard(for: "b-pinned", serverID: serverB.id))
+        let revokedAsyncHit = await state.loadCachedDashboard(for: "b-pinned", serverID: serverB.id)
+        XCTAssertNil(revokedAsyncHit)
+    }
+
+    func testDashboardCacheStoreRecoversAfterCacheDirectoryPurgeAndBoundsQueue() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-recover-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 20, maxPendingSaves: 4)
+        let serverID = UUID()
+
+        func makeSnapshot(uid: String, title: String) -> CachedDashboardState {
+            CachedDashboardState(
+                serverID: serverID,
+                dashboardUID: uid,
+                document: DashboardDocument(uid: uid, title: title, tags: nil, panels: nil, templating: nil),
+                panelData: [1: .empty],
+                variableValues: [:],
+                dynamicVariableOptions: [:],
+                timeRange: .h6,
+                loadDurationMs: 10,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        }
+
+        // 1. Initial write creates directory.
+        let saved1 = await store.saveDashboard(makeSnapshot(uid: "d1", title: "Before Purge"), connectionHash: "h1")
+        XCTAssertTrue(saved1)
+
+        // 2. Simulate OS purging Caches/ directory mid-run (e.g. long-running tvOS wallboard).
+        try FileManager.default.removeItem(at: tempDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.path))
+
+        // 3. Subsequent write recreates the directory and succeeds on retry.
+        let saved2 = await store.saveDashboard(makeSnapshot(uid: "d2", title: "After Purge"), connectionHash: "h1")
+        XCTAssertTrue(saved2)
+        let loaded2 = await store.loadDashboard(uid: "d2", serverID: serverID, connectionHash: "h1")
+        XCTAssertEqual(loaded2?.document.title, "After Purge")
+
+        // 4. Rapid burst of repeated fire-and-forget saves coalesces cleanly to the newest version.
+        for i in 1...40 {
+            store.enqueueSaveDashboard(makeSnapshot(uid: "burst", title: "Version \(i)"), connectionHash: "h1")
+        }
+        await store.drain()
+        let burstLoaded = await store.loadDashboard(uid: "burst", serverID: serverID, connectionHash: "h1")
+        XCTAssertEqual(burstLoaded?.document.title, "Version 40")
     }
 
     @MainActor
@@ -2387,6 +2600,206 @@ final class GirafanaTests: XCTestCase {
         XCTAssertTrue(partial.shouldCommit)
         XCTAssertEqual(partial.merged[2], freshCPU)
         XCTAssertEqual(partial.merged[3], cachedMem)
+    }
+
+    func testDashboardRefreshStatePickerChangePartialFailureDoesNotMixSnapshots() throws {
+        let promDS = DatasourceRef(type: "prometheus", uid: "prom")
+        let panel1 = GrafanaPanel(
+            id: 1, title: "CPU", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "cpu{cluster=\"$cluster\"}", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let panel2 = GrafanaPanel(
+            id: 2, title: "Mem", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "mem{cluster=\"$cluster\"}", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let doc = DashboardDocument(
+            uid: "cluster-dash",
+            title: "Cluster",
+            tags: nil,
+            panels: [panel1, panel2],
+            templating: TemplatingSection(list: [
+                TemplateVariable(name: "cluster", label: "Cluster", type: "custom", query: .string("prod,staging"), includeAll: false, allValue: nil, current: nil)
+            ])
+        )
+        let serverID = UUID()
+        let prodCPU: PanelRenderData = .stat([StatItem(id: "1", label: "CPU", formattedValue: "40%", rawValue: 40, color: .green)])
+        let prodMem: PanelRenderData = .stat([StatItem(id: "2", label: "Mem", formattedValue: "60%", rawValue: 60, color: .green)])
+        let stagingCPU: PanelRenderData = .stat([StatItem(id: "1", label: "CPU", formattedValue: "15%", rawValue: 15, color: .green)])
+        let stagingMem: PanelRenderData = .stat([StatItem(id: "2", label: "Mem", formattedValue: "25%", rawValue: 25, color: .green)])
+
+        var state = DashboardRefreshState()
+        state.applyColdDocument(doc, variables: ["cluster": "prod"], fetchedAt: Date(), preserveMatchingOptions: false)
+        let initialReq = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        let initialSnap = state.applyQueryResults(
+            [1: prodCPU, 2: prodMem],
+            for: initialReq,
+            panels: [panel1, panel2],
+            serverID: serverID,
+            dashboardUID: "cluster-dash",
+            durationMs: 20
+        )
+        XCTAssertNotNil(initialSnap)
+        XCTAssertEqual(state.displayedInputs?.variables["cluster"], "prod")
+
+        // Picker mutates variableValues BEFORE triggerQueryAll (pendingVariables: nil) -> partial failure must not mix.
+        state.selectVariable(name: "cluster", value: "staging")
+        let pickerReq = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        let mixedSnap = state.applyQueryResults(
+            [1: stagingCPU, 2: .error("502")],
+            for: pickerReq,
+            panels: [panel1, panel2],
+            serverID: serverID,
+            dashboardUID: "cluster-dash",
+            durationMs: 25
+        )
+        XCTAssertNil(mixedSnap)
+        XCTAssertTrue(state.backgroundRefreshFailed)
+        XCTAssertEqual(state.panelData[1], prodCPU)
+        XCTAssertEqual(state.panelData[2], prodMem)
+        XCTAssertEqual(state.displayedInputs?.variables["cluster"], "prod")
+        XCTAssertEqual(state.committedSnapshot?.variableValues["cluster"], "prod")
+
+        // Time-range picker change + partial failure must not mix either.
+        state.selectVariable(name: "cluster", value: "prod")
+        state.selectTimeRange(.h24)
+        let rangeReq = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        let rangeMixed = state.applyQueryResults(
+            [1: stagingCPU, 2: .error("timeout")],
+            for: rangeReq,
+            panels: [panel1, panel2],
+            serverID: serverID,
+            dashboardUID: "cluster-dash",
+            durationMs: 30
+        )
+        XCTAssertNil(rangeMixed)
+        XCTAssertEqual(state.displayedInputs?.timeRange, .h6)
+        XCTAssertEqual(state.panelData[1], prodCPU)
+
+        // Full success updates cleanly.
+        state.selectVariable(name: "cluster", value: "staging")
+        state.selectTimeRange(.h6)
+        let stagingReq = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        let stagingSnap = state.applyQueryResults(
+            [1: stagingCPU, 2: stagingMem],
+            for: stagingReq,
+            panels: [panel1, panel2],
+            serverID: serverID,
+            dashboardUID: "cluster-dash",
+            durationMs: 18
+        )
+        XCTAssertEqual(stagingSnap?.variableValues["cluster"], "staging")
+        XCTAssertEqual(state.displayedInputs?.variables["cluster"], "staging")
+    }
+
+    func testDashboardRefreshStateVariableOptionsOnChangedLabelEmptyLookupAndEmptyPanels() throws {
+        let promDS = DatasourceRef(type: "prometheus", uid: "prom")
+        let panel = GrafanaPanel(
+            id: 1, title: "CPU", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "up", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let docV1 = DashboardDocument(
+            uid: "var-dash",
+            title: "V1",
+            tags: nil,
+            panels: [panel],
+            templating: TemplatingSection(list: [
+                TemplateVariable(name: "scope", label: "Scope", type: "query", query: .string("label_values(cluster)"), includeAll: true, allValue: ".+", current: nil)
+            ])
+        )
+        let docV2 = DashboardDocument(
+            uid: "var-dash",
+            title: "V2",
+            tags: nil,
+            panels: [panel],
+            templating: TemplatingSection(list: [
+                TemplateVariable(name: "scope", label: "Scope", type: "query", query: .string("label_values(namespace)"), includeAll: true, allValue: ".+", current: nil)
+            ])
+        )
+        let docV3Empty = DashboardDocument(
+            uid: "var-dash",
+            title: "V3 Empty",
+            tags: nil,
+            panels: [],
+            templating: nil
+        )
+        let serverID = UUID()
+        let okData: PanelRenderData = .stat([StatItem(id: "1", label: "CPU", formattedValue: "10%", rawValue: 10, color: .green)])
+
+        var state = DashboardRefreshState()
+        state.applyColdDocument(docV1, variables: ["scope": ".+"], fetchedAt: Date(), preserveMatchingOptions: false)
+        _ = state.applyVariableOptionsResult(for: docV1, options: ["scope": ["prod", "staging"]], serverID: serverID, dashboardUID: "var-dash")
+        let reqV1 = try XCTUnwrap(state.makeQueryRequest(pendingDocument: nil, pendingVariables: nil, pendingDocumentFetchedAt: nil))
+        _ = state.applyQueryResults([1: okData], for: reqV1, panels: [panel], serverID: serverID, dashboardUID: "var-dash", durationMs: 10)
+        XCTAssertEqual(state.dynamicVariableOptions, ["scope": ["prod", "staging"]])
+
+        // Panels finish before label lookup on changed label -> stale cluster options dropped.
+        let reqV2 = try XCTUnwrap(state.makeQueryRequest(pendingDocument: docV2, pendingVariables: ["scope": ".+"], pendingDocumentFetchedAt: Date()))
+        let snapV2BeforeLookup = state.applyQueryResults([1: okData], for: reqV2, panels: [panel], serverID: serverID, dashboardUID: "var-dash", durationMs: 12)
+        XCTAssertEqual(state.dynamicVariableOptions, [:])
+        XCTAssertEqual(snapV2BeforeLookup?.dynamicVariableOptions, [:])
+
+        let patchedV2 = state.applyVariableOptionsResult(for: docV2, options: ["scope": ["kube-system", "default"]], serverID: serverID, dashboardUID: "var-dash")
+        XCTAssertEqual(state.dynamicVariableOptions, ["scope": ["kube-system", "default"]])
+        XCTAssertEqual(patchedV2?.dynamicVariableOptions, ["scope": ["kube-system", "default"]])
+
+        // Failed/empty lookup clears options instead of keeping old ones.
+        _ = state.applyVariableOptionsResult(for: docV1, options: [:], serverID: serverID, dashboardUID: "var-dash")
+        let reqV1Again = try XCTUnwrap(state.makeQueryRequest(pendingDocument: docV1, pendingVariables: ["scope": ".+"], pendingDocumentFetchedAt: Date()))
+        _ = state.applyQueryResults([1: okData], for: reqV1Again, panels: [panel], serverID: serverID, dashboardUID: "var-dash", durationMs: 12)
+        XCTAssertEqual(state.dynamicVariableOptions, [:])
+
+        // Zero-panel document clears old panelData.
+        let reqV3 = try XCTUnwrap(state.makeQueryRequest(pendingDocument: docV3Empty, pendingVariables: [:], pendingDocumentFetchedAt: Date()))
+        let snapV3 = state.applyEmptyPanelsRefresh(request: reqV3, serverID: serverID, dashboardUID: "var-dash")
+        XCTAssertTrue(state.panelData.isEmpty)
+        XCTAssertTrue(snapV3.panelData.isEmpty)
+    }
+
+    func testTargetedDefaultLokiUIDUpdateDoesNotOverwriteEditsOrResurrectDeletedServer() {
+        let suiteName = "app.girafana.tests.lokidiscovery.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let serverID = UUID()
+        let initial = ServerProfile(id: serverID, name: "Prod", baseURL: "https://old.example.com", defaultLokiUID: nil)
+        credStore.upsertServer(initial, token: "glsa_1", makeActive: true)
+
+        var edited = initial
+        edited.baseURL = "https://new.example.com"
+        credStore.upsertServer(edited, token: nil, makeActive: false)
+        XCTAssertTrue(credStore.updateDefaultLokiUIDIfUnset("loki-uid", for: serverID))
+        XCTAssertEqual(credStore.server(id: serverID)?.baseURL, "https://new.example.com")
+        XCTAssertEqual(credStore.server(id: serverID)?.defaultLokiUID, "loki-uid")
+
+        credStore.removeServer(id: serverID)
+        XCTAssertFalse(credStore.updateDefaultLokiUIDIfUnset("loki-uid", for: serverID))
+        XCTAssertTrue(credStore.loadServers().isEmpty)
+        XCTAssertNil(credStore.loadActiveServerID())
+    }
+
+    func testPanelBatchCoalescerStopsDeliveryAfterCancel() async {
+        final class DeliveryRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var batches: [[Int: PanelRenderData]] = []
+            func append(_ batch: [Int: PanelRenderData]) { lock.withLock { batches.append(batch) } }
+            func snapshot() -> [[Int: PanelRenderData]] { lock.withLock { batches } }
+        }
+        let recorder = DeliveryRecorder()
+        let coalescer = PanelBatchCoalescer { batch in
+            recorder.append(batch)
+        }
+        await coalescer.enqueue([1: .empty])
+        await coalescer.enqueue([2: .empty])
+        await coalescer.cancel()
+        await coalescer.enqueue([3: .empty])
+        try? await Task.sleep(for: .milliseconds(130))
+
+        let delivered = recorder.snapshot()
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.first, [1: .empty])
     }
 
     @MainActor
