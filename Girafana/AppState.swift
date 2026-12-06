@@ -17,9 +17,10 @@ struct PaywallRequest: Identifiable, Sendable {
     let feature: ProFeature?
 }
 
-struct VerifiedServerCredentials: Sendable, Equatable {
-    let hasCredentials: Bool
-    let connectionHash: String?
+enum VerifiedServerCredentials: Sendable, Equatable {
+    case verified(connectionHash: String)
+    case missing
+    case transientError
 }
 
 @MainActor
@@ -278,19 +279,61 @@ final class AppState {
     ) async -> VerifiedServerCredentials {
         await Task.detached(priority: .userInitiated) {
             if profile.isDemo {
-                return VerifiedServerCredentials(hasCredentials: true, connectionHash: "demo")
+                return .verified(connectionHash: "demo")
             }
-            guard store.hasCredentials(for: profile) else {
-                return VerifiedServerCredentials(hasCredentials: false, connectionHash: nil)
+            let headers: [CustomHTTPHeader]
+            switch store.loadCustomHeadersStatus(for: profile.id) {
+            case .found(let loaded):
+                headers = loaded
+            case .notFound:
+                headers = []
+            case .transientError:
+                return .transientError
             }
-            let token = profile.authMethod == .anonymous ? nil : store.loadToken(for: profile.id)
-            let headers = store.loadCustomHeaders(for: profile.id)
-            let hash = ServerProfile.effectiveConnectionHash(
-                profile: profile,
-                token: token,
-                customHeaders: headers
-            )
-            return VerifiedServerCredentials(hasCredentials: true, connectionHash: hash)
+
+            switch profile.authMethod {
+            case .anonymous:
+                let hash = ServerProfile.effectiveConnectionHash(
+                    profile: profile,
+                    token: nil,
+                    customHeaders: headers
+                )
+                return .verified(connectionHash: hash)
+            case .bearerToken:
+                switch store.loadTokenStatus(for: profile.id) {
+                case .found(let token):
+                    let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return .missing }
+                    let hash = ServerProfile.effectiveConnectionHash(
+                        profile: profile,
+                        token: trimmed,
+                        customHeaders: headers
+                    )
+                    return .verified(connectionHash: hash)
+                case .notFound:
+                    return .missing
+                case .transientError:
+                    return .transientError
+                }
+            case .basicAuth:
+                let user = profile.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !user.isEmpty else { return .missing }
+                switch store.loadTokenStatus(for: profile.id) {
+                case .found(let token):
+                    let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return .missing }
+                    let hash = ServerProfile.effectiveConnectionHash(
+                        profile: profile,
+                        token: trimmed,
+                        customHeaders: headers
+                    )
+                    return .verified(connectionHash: hash)
+                case .notFound:
+                    return .missing
+                case .transientError:
+                    return .transientError
+                }
+            }
         }.value
     }
 
@@ -495,7 +538,8 @@ final class AppState {
               servers.contains(where: { $0.id == targetID })
         else { return }
 
-        if verified.hasCredentials, let newHash = verified.connectionHash {
+        switch verified {
+        case .verified(let newHash):
             if !hadToken || previousHash != newHash {
                 if previousHash != nil {
                     clearDashboardCache(for: targetID)
@@ -511,7 +555,7 @@ final class AppState {
                 refreshNonce += 1
                 await refreshAll()
             }
-        } else {
+        case .missing:
             verifiedConnectionHashByServer.removeValue(forKey: targetID)
             invalidateInFlightCredentialChecks(for: targetID)
             clearDashboardCache(for: targetID)
@@ -523,6 +567,10 @@ final class AppState {
                 dashboardsUpdatedAt = nil
                 refreshNonce += 1
             }
+        case .transientError:
+            // Transient Keychain error (e.g. locked device): leave existing cache and auth state
+            // untouched so the next foreground check can retry cleanly.
+            break
         }
     }
 
@@ -744,22 +792,27 @@ final class AppState {
             else {
                 return nil
             }
-            guard verified.hasCredentials, let verifiedHash = verified.connectionHash else {
+            switch verified {
+            case .verified(let verifiedHash):
+                if let previousHash, previousHash != verifiedHash {
+                    clearDashboardCache(for: targetServerID)
+                    verifiedConnectionHashByServer[targetServerID] = verifiedHash
+                    return nil
+                }
+                verifiedConnectionHashByServer[targetServerID] = verifiedHash
+                inactiveCheckToken = checkToken
+                connHash = verifiedHash
+            case .missing:
                 // Missing credentials always invalidate pending checks & bump revision even when
                 // `previousHash` was nil (cold launch) so an earlier suspended check cannot restore it.
                 verifiedConnectionHashByServer.removeValue(forKey: targetServerID)
                 invalidateInFlightCredentialChecks(for: targetServerID)
                 clearDashboardCache(for: targetServerID)
                 return nil
-            }
-            if let previousHash, previousHash != verifiedHash {
-                clearDashboardCache(for: targetServerID)
-                verifiedConnectionHashByServer[targetServerID] = verifiedHash
+            case .transientError:
+                // Transient Keychain error: skip this read without wiping cached snapshots on disk.
                 return nil
             }
-            verifiedConnectionHashByServer[targetServerID] = verifiedHash
-            inactiveCheckToken = checkToken
-            connHash = verifiedHash
         } else if let existingHash = resolvedConnectionHash(for: targetServerID) {
             connHash = existingHash
         } else {
@@ -1510,6 +1563,11 @@ final class AppState {
         }
         // Invalidate cached snapshots only when the effective credentials or headers changed.
         invalidateInFlightCredentialChecks()
+        let fetchedHash = ServerProfile.effectiveConnectionHash(
+            profile: current,
+            token: target.authMethod == .anonymous ? nil : cleanSecret,
+            customHeaders: headers
+        )
         let newHash = computeEffectiveConnectionHashSync(for: current)
         if let newHash {
             verifiedConnectionHashByServer[id] = newHash
@@ -1520,20 +1578,43 @@ final class AppState {
             clearDashboardCache(for: id)
         }
 
-        cachedPrometheusUIDsByServer[id] = sources.filter { $0.type == "prometheus" }.map(\.uid)
+        // Only publish and cache the catalog we just fetched if the effective credentials that
+        // stayed in Keychain match the exact credentials `client` used. If iCloud installed a
+        // newer token/header while this sign-in was in flight, start a fresh fetch under them.
+        let fetchedMatchesStored = (newHash == fetchedHash)
+        if fetchedMatchesStored {
+            cachedPrometheusUIDsByServer[id] = sources.filter { $0.type == "prometheus" }.map(\.uid)
+        }
         if activeServerID == id {
-            hasToken = store.hasCredentials(for: current)
-            dashboards = dashes.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-            refreshPinnedDashboardMetadata(for: id, dashboards: dashboards)
-            datasources = sources
-            hasLiveDashboards = true
-            let now = Date()
-            dashboardsUpdatedAt = now
-            cacheServerCatalog(serverID: id, dashboards: dashboards, datasources: sources, updatedAt: now)
-            lastError = nil
-            refreshNonce += 1
-            reloadWidgets()
-            scheduleAlertsRefresh(announceNew: false, force: true)
+            hasToken = (newHash != nil)
+            if fetchedMatchesStored {
+                dashboards = dashes.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+                refreshPinnedDashboardMetadata(for: id, dashboards: dashboards)
+                datasources = sources
+                hasLiveDashboards = true
+                let now = Date()
+                dashboardsUpdatedAt = now
+                cacheServerCatalog(
+                    serverID: id,
+                    dashboards: dashboards,
+                    datasources: sources,
+                    updatedAt: now,
+                    expectedConnectionHash: fetchedHash
+                )
+                lastError = nil
+                refreshNonce += 1
+                reloadWidgets()
+                scheduleAlertsRefresh(announceNew: false, force: true)
+            } else {
+                dashboards = []
+                datasources = []
+                hasLiveDashboards = false
+                dashboardsUpdatedAt = nil
+                lastError = nil
+                refreshNonce += 1
+                reloadWidgets()
+                await refreshAll()
+            }
         } else if activate {
             await switchServer(to: id)
         } else {
@@ -1646,7 +1727,7 @@ final class AppState {
 
         let verified: VerifiedServerCredentials
         if target.isDemo {
-            verified = VerifiedServerCredentials(hasCredentials: true, connectionHash: "demo")
+            verified = .verified(connectionHash: "demo")
         } else {
             verified = await credentialVerifier(target, store)
         }
@@ -1657,7 +1738,8 @@ final class AppState {
               servers.contains(where: { $0.id == serverID })
         else { return }
 
-        if verified.hasCredentials, let newHash = verified.connectionHash {
+        switch verified {
+        case .verified(let newHash):
             if let previousHash, previousHash != newHash {
                 clearDashboardCache(for: serverID)
             }
@@ -1674,11 +1756,17 @@ final class AppState {
                     scheduleCacheHydration(for: serverID)
                 }
             }
-        } else {
+        case .missing:
             verifiedConnectionHashByServer.removeValue(forKey: serverID)
             invalidateInFlightCredentialChecks(for: serverID)
             hasToken = false
             clearDashboardCache(for: serverID)
+            dashboards = []
+            datasources = []
+            dashboardsUpdatedAt = nil
+        case .transientError:
+            // Transient Keychain error: keep cache gate closed for now without wiping disk files.
+            verifiedConnectionHashByServer.removeValue(forKey: serverID)
             dashboards = []
             datasources = []
             dashboardsUpdatedAt = nil

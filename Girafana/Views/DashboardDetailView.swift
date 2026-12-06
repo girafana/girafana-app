@@ -811,9 +811,10 @@ struct DashboardDetailView: View {
     }
 
     private func triggerQueryAll() {
-        // Without an aligned document (load failed, or server connection changed) there are no
-        // trusted panels to query, so reload the dashboard definition under the active connection.
-        guard refreshState.document != nil, isStateAligned else {
+        // Without an aligned document — OR while the visible snapshot is redacted and still needs
+        // a live document fetch (e.g. stripped textbox default) — never run panel-only queries;
+        // restart a full live document load instead so queries never run with a broadened filter.
+        guard refreshState.canRunPanelOnlyQuery(isStateAligned: isStateAligned) else {
             Task { await runLoad(forceRefetch: true) }
             return
         }
@@ -924,51 +925,12 @@ struct DashboardDetailView: View {
             guard let label = v.lokiLabelName else { return nil }
             return (v.name, label)
         }
-        let lokiUID = targetServer?.defaultLokiUID
-            ?? (serverID == appState.activeServerID ? appState.lokiDatasources.first?.uid : nil)
         variableOptionsTask?.cancel()
         variableOptionsTask = nil
         let optionsGen = refreshState.beginVariableOptionsGeneration()
 
-        if let lokiUID, !lokiVars.isEmpty {
-            variableOptionsTask = Task(priority: .utility) {
-                let resolved: AuthenticatedGrafanaClient
-                if let authenticatedClient {
-                    resolved = authenticatedClient
-                } else {
-                    guard let fresh = try? await appState.makeClientWithHashAsync(for: serverID) else { return }
-                    resolved = fresh
-                }
-                guard !Task.isCancelled else { return }
-                let finalOptions = await Self.fetchVariableOptions(
-                    client: resolved.client,
-                    lokiUID: lokiUID,
-                    queryVars: lokiVars
-                )
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    guard !Task.isCancelled,
-                          refreshState.shouldAcceptVariableOptions(generation: optionsGen),
-                          currentConnectionRevision == expectedRevision
-                    else { return }
-                    variableOptionsTask = nil
-                    if let updatedSnapshot = refreshState.applyVariableOptionsResult(
-                        for: targetDoc,
-                        options: finalOptions,
-                        serverID: serverID,
-                        dashboardUID: targetUID
-                    ) {
-                        appState.cacheDashboard(
-                            updatedSnapshot,
-                            expectedRevision: expectedRevision,
-                            expectedConnectionHash: resolved.connectionHash
-                        )
-                    }
-                }
-            }
-        } else {
-            // No Loki variables (or no Loki datasource): record empty options for this
-            // document so stale dropdown options from a previous schema never linger.
+        guard !lokiVars.isEmpty else {
+            // Document genuinely has no Loki variables: mark options loaded and clear any stale ones.
             if let updatedSnapshot = refreshState.applyVariableOptionsResult(
                 for: targetDoc,
                 options: [:],
@@ -979,6 +941,54 @@ struct DashboardDetailView: View {
                     updatedSnapshot,
                     expectedRevision: expectedRevision,
                     expectedConnectionHash: authenticatedClient?.connectionHash
+                )
+            }
+            return
+        }
+
+        let lokiUID = targetServer?.defaultLokiUID
+            ?? (serverID == appState.activeServerID ? appState.lokiDatasources.first?.uid : nil)
+        guard let lokiUID else {
+            // Datasource discovery has not provided a Loki UID yet: leave `variableOptionsLoaded`
+            // false so reopening (or a later refresh once datasources arrive) restarts the lookup.
+            return
+        }
+
+        variableOptionsTask = Task {
+            defer {
+                if refreshState.shouldAcceptVariableOptions(generation: optionsGen) {
+                    variableOptionsTask = nil
+                }
+            }
+            let resolved: AuthenticatedGrafanaClient
+            if let authenticatedClient {
+                resolved = authenticatedClient
+            } else {
+                guard let fresh = try? await appState.makeClientWithHashAsync(for: serverID) else {
+                    return
+                }
+                resolved = fresh
+            }
+            guard !Task.isCancelled else { return }
+            let finalOptions = await Self.fetchVariableOptions(
+                client: resolved.client,
+                lokiUID: lokiUID,
+                queryVars: lokiVars
+            )
+            guard !Task.isCancelled,
+                  refreshState.shouldAcceptVariableOptions(generation: optionsGen),
+                  currentConnectionRevision == expectedRevision
+            else { return }
+            if let updatedSnapshot = refreshState.applyVariableOptionsResult(
+                for: targetDoc,
+                options: finalOptions,
+                serverID: serverID,
+                dashboardUID: targetUID
+            ) {
+                appState.cacheDashboard(
+                    updatedSnapshot,
+                    expectedRevision: expectedRevision,
+                    expectedConnectionHash: resolved.connectionHash
                 )
             }
         }
@@ -1411,6 +1421,14 @@ struct DashboardRefreshState {
     var needsVariableOptionsRestart: Bool {
         guard let doc = document else { return false }
         return !variableOptionsLoaded && !DashboardRefreshMerge.lokiLabelsByVariable(in: doc).isEmpty
+    }
+
+    /// True only when panel-only queries can safely run against `document` (aligned state AND
+    /// not holding a disk-redacted snapshot that requires fetching the live document first).
+    func canRunPanelOnlyQuery(isStateAligned: Bool) -> Bool {
+        guard document != nil, isStateAligned else { return false }
+        guard committedSnapshot?.needsRevalidation != true else { return false }
+        return true
     }
 
     /// Evaluates whether the currently displayed/cached snapshot is fresh enough to skip network

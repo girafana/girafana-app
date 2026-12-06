@@ -149,15 +149,50 @@ public struct CachedDashboardState: Codable, Sendable {
         variableOptionsLoaded = try c.decodeIfPresent(Bool.self, forKey: .variableOptionsLoaded) ?? true
     }
 
-    /// Strips raw Loki log payloads and redacts free-text textbox variable values and defaults
-    /// (`variableValues`, `document.templating.list[].current`, and `document.templating.list[].query`)
-    /// before persisting to disk. Marks `needsRevalidation = true` whenever any log panel or textbox
-    /// value/default was redacted so reopening the dashboard fetches the live document and refreshes
-    /// right away instead of running queries with an empty redacted filter.
+    private static func flattenAllPanels(_ panels: [GrafanaPanel]?) -> [GrafanaPanel] {
+        guard let panels else { return [] }
+        var result: [GrafanaPanel] = []
+        for panel in panels {
+            result.append(panel)
+            if let nested = panel.panels {
+                result.append(contentsOf: flattenAllPanels(nested))
+            }
+        }
+        return result
+    }
+
+    private static func lokiBackedPanelIDs(in document: DashboardDocument) -> Set<Int> {
+        var ids = Set<Int>()
+        for panel in flattenAllPanels(document.panels) where panel.type != "row" {
+            if panel.type == "logs" || panel.datasource?.type?.lowercased() == "loki" {
+                ids.insert(panel.id)
+                continue
+            }
+            if let targets = panel.targets,
+               targets.contains(where: { $0.datasource?.type?.lowercased() == "loki" })
+            {
+                ids.insert(panel.id)
+            }
+        }
+        return ids
+    }
+
+    /// Strips raw Loki payloads (both `.logs` render data AND any panel backed by a `"loki"`
+    /// datasource, such as Loki lines rendered in a `.table`) and redacts free-text textbox
+    /// variable values and defaults (`variableValues`, `document.templating.list[].current`, and
+    /// `document.templating.list[].query`) before persisting to disk. Marks `needsRevalidation = true`
+    /// whenever any log/Loki panel or textbox value/default was redacted so reopening the dashboard
+    /// fetches the live document and refreshes right away instead of running queries with an empty
+    /// redacted filter.
     public func sanitizedForDiskPersistence() -> CachedDashboardState {
+        let lokiPanelIDs = Self.lokiBackedPanelIDs(in: document)
         var strippedLogs = false
-        let filteredPanels = panelData.filter { _, value in
+        let filteredPanels = panelData.filter { panelID, value in
             if case .logs = value {
+                strippedLogs = true
+                return false
+            }
+            if lokiPanelIDs.contains(panelID) {
                 strippedLogs = true
                 return false
             }
@@ -310,20 +345,25 @@ public final class DashboardCacheStore: Sendable {
     private final class FIFOQueue: @unchecked Sendable {
         private let lock = NSLock()
         private let maxPendingFireAndForgetSaves: Int
+        private let onBarrierEnqueued: (@Sendable () -> Void)?
         private var queue: [Operation] = []
         private var waiter: CheckedContinuation<Operation?, Never>?
         private var isFinished = false
 
-        init(maxPendingFireAndForgetSaves: Int) {
+        init(
+            maxPendingFireAndForgetSaves: Int,
+            onBarrierEnqueued: (@Sendable () -> Void)? = nil
+        ) {
             self.maxPendingFireAndForgetSaves = max(1, maxPendingFireAndForgetSaves)
+            self.onBarrierEnqueued = onBarrierEnqueued
         }
 
         func enqueue(_ op: Operation) {
-            let resumeWaiter: CheckedContinuation<Operation?, Never>? = lock.withLock {
-                guard !isFinished else { return nil }
+            let (resumeWaiter, notifyBarrier): (CheckedContinuation<Operation?, Never>?, Bool) = lock.withLock {
+                guard !isFinished else { return (nil, false) }
                 if let waiter {
                     self.waiter = nil
-                    return waiter
+                    return (waiter, op.isBarrier)
                 }
 
                 if let saveKey = op.fireAndForgetSaveKey {
@@ -335,7 +375,7 @@ public final class DashboardCacheStore: Sendable {
                     {
                         queue.remove(at: existingIdx)
                         queue.append(op)
-                        return nil
+                        return (nil, false)
                     }
                     // Enforce an upper bound ONLY on fire-and-forget saves after the last barrier;
                     // never evict a save that sits in front of a queued read/load/barrier.
@@ -348,7 +388,7 @@ public final class DashboardCacheStore: Sendable {
                         queue.remove(at: tailOldest)
                     }
                     queue.append(op)
-                    return nil
+                    return (nil, false)
                 }
 
                 // A clear supersedes any earlier fire-and-forget saves for that scope after the
@@ -367,7 +407,10 @@ public final class DashboardCacheStore: Sendable {
                 }
 
                 queue.append(op)
-                return nil
+                return (nil, op.isBarrier)
+            }
+            if notifyBarrier {
+                onBarrierEnqueued?()
             }
             resumeWaiter?.resume(returning: op)
         }
@@ -409,7 +452,8 @@ public final class DashboardCacheStore: Sendable {
         maxDiskDashboards: Int = 50,
         maxPendingSaves: Int = 64,
         encryptionKey: SymmetricKey? = nil,
-        startGate: (@Sendable () async -> Void)? = nil
+        startGate: (@Sendable () async -> Void)? = nil,
+        onBarrierEnqueued: (@Sendable () -> Void)? = nil
     ) {
         let baseDirectory: URL
         let legacyPlaintextDirectory: URL?
@@ -429,7 +473,10 @@ public final class DashboardCacheStore: Sendable {
             resolvedInjectedKey = encryptionKey
         }
 
-        let queue = FIFOQueue(maxPendingFireAndForgetSaves: maxPendingSaves)
+        let queue = FIFOQueue(
+            maxPendingFireAndForgetSaves: maxPendingSaves,
+            onBarrierEnqueued: onBarrierEnqueued
+        )
         self.queue = queue
 
         let maxFiles = max(1, maxDiskDashboards)

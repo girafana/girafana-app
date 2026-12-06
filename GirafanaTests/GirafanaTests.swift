@@ -2151,11 +2151,23 @@ final class GirafanaTests: XCTestCase {
 
         let store = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
         let serverID = UUID()
+        let lokiTablePanel = GrafanaPanel(
+            id: 3,
+            title: "Loki Table",
+            description: nil,
+            type: "table",
+            datasource: DatasourceRef(type: "loki", uid: "loki-1"),
+            targets: nil,
+            fieldConfig: nil,
+            options: nil,
+            gridPos: nil,
+            panels: nil
+        )
         let doc = DashboardDocument(
             uid: "ops",
             title: "Sensitive Ops Dashboard",
             tags: nil,
-            panels: nil,
+            panels: [lokiTablePanel],
             templating: TemplatingSection(list: [
                 TemplateVariable(
                     name: "query",
@@ -2176,6 +2188,7 @@ final class GirafanaTests: XCTestCase {
             panelData: [
                 1: .stat([StatItem(id: "ok", label: "Up", formattedValue: "1", rawValue: 1, color: .green)]),
                 2: .logs([LogEntry(id: "l1", timestamp: Date(timeIntervalSince1970: 1_700_000_000), line: "Authorization: Bearer glsa_secret_log_token", labels: ["level": "info"])]),
+                3: .table(columns: ["Line"], rows: [["Authorization: Bearer glsa_loki_table_secret"]]),
             ],
             variableValues: ["query": "secret-search-filter", "env": "prod"],
             dynamicVariableOptions: [:],
@@ -2198,17 +2211,19 @@ final class GirafanaTests: XCTestCase {
         let rawText = String(decoding: rawBytes, as: UTF8.self)
         XCTAssertFalse(rawText.contains("Sensitive Ops Dashboard"))
         XCTAssertFalse(rawText.contains("glsa_secret_log_token"))
+        XCTAssertFalse(rawText.contains("glsa_loki_table_secret"))
         XCTAssertFalse(rawText.contains("secret-search-filter"))
         XCTAssertFalse(rawText.contains("secret-textbox-default"))
         XCTAssertFalse(rawText.contains("secret-textbox-query-default"))
 
         // Decoded snapshot retains non-log panels, custom variables, and documentFetchedAt, while
-        // stripping raw log payloads (flagging needsRevalidation) and redacting textbox values in
-        // variableValues, document.templating.list[].current, and document.templating.list[].query.
+        // stripping raw log payloads AND Loki-backed table panels (flagging needsRevalidation) and
+        // redacting textbox values in variableValues, current, and query.
         let loaded = await store.loadDashboard(uid: "ops", serverID: serverID, connectionHash: "h-sec")
         let decoded = try XCTUnwrap(loaded)
         XCTAssertNotNil(decoded.panelData[1])
         XCTAssertNil(decoded.panelData[2])
+        XCTAssertNil(decoded.panelData[3])
         XCTAssertTrue(decoded.needsRevalidation)
         XCTAssertEqual(decoded.variableValues["env"], "prod")
         XCTAssertEqual(decoded.variableValues["query"], "")
@@ -2218,8 +2233,9 @@ final class GirafanaTests: XCTestCase {
         XCTAssertEqual(decoded.documentFetchedAt, Date(timeIntervalSince1970: 1_699_999_000))
 
         // Reopening a redacted snapshot must require a live document refetch without preserving
-        // redacted empty textbox variables.
+        // redacted empty textbox variables AND must block panel-only queries (e.g. time-range changes).
         let rehydratedState = DashboardRefreshState(initialSnapshot: decoded)
+        XCTAssertFalse(rehydratedState.canRunPanelOnlyQuery(isStateAligned: true))
         let revalDecision = rehydratedState.evaluateFreshness(
             savedTimeRange: .h6,
             cachedTimeRange: decoded.timeRange,
@@ -2232,6 +2248,23 @@ final class GirafanaTests: XCTestCase {
         XCTAssertFalse(revalDecision.isFresh)
         XCTAssertTrue(revalDecision.needsDocumentFetch)
         XCTAssertFalse(revalDecision.preserveUserVariables)
+
+        // A snapshot with ONLY a Loki-backed table panel (no .logs, no textbox) still strips & revalidates.
+        let lokiTableOnlyDoc = DashboardDocument(uid: "lt", title: "LT", tags: nil, panels: [lokiTablePanel], templating: nil)
+        let lokiTableOnlySnap = CachedDashboardState(
+            serverID: serverID,
+            dashboardUID: "lt",
+            document: lokiTableOnlyDoc,
+            panelData: [3: .table(columns: ["Line"], rows: [["raw loki line"]])],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date()
+        )
+        let sanitizedLokiTable = lokiTableOnlySnap.sanitizedForDiskPersistence()
+        XCTAssertNil(sanitizedLokiTable.panelData[3])
+        XCTAssertTrue(sanitizedLokiTable.needsRevalidation)
 
         // Redacting ONLY a textbox (with zero log panels) must still set needsRevalidation = true.
         let textboxOnlySnapshot = CachedDashboardState(
@@ -2352,7 +2385,7 @@ final class GirafanaTests: XCTestCase {
         XCTAssertNotNil(state.cachedDashboard(for: "fresh-c", serverID: server.id))
 
         // Stale foreground verifier now resumes with B: must be dropped without overwriting C.
-        gate.resume(returning: VerifiedServerCredentials(hasCredentials: true, connectionHash: hashB))
+        gate.resume(returning: .verified(connectionHash: hashB))
         await fgTask.value
 
         XCTAssertEqual(state.resolvedConnectionHash(for: server.id), hashC)
@@ -2504,18 +2537,20 @@ final class GirafanaTests: XCTestCase {
 
         // 2. A save sitting in front of a queued read must NEVER be evicted by tail saves exceeding cap.
         let gate2 = AlertTestGate<Void>()
+        let readEnqueued = expectation(description: "Read barrier enqueued in FIFOQueue")
         let store2 = DashboardCacheStore(
             directory: tempDir2,
             maxDiskDashboards: 20,
             maxPendingSaves: 2,
-            startGate: { await gate2.pause() }
+            startGate: { await gate2.pause() },
+            onBarrierEnqueued: { readEnqueued.fulfill() }
         )
         await gate2.waitUntilPaused()
         store2.enqueueSaveDashboard(makeSnap(uid: "A", title: "BeforeRead"), connectionHash: "h1")
         let queuedRead = Task {
             await store2.loadDashboard(uid: "A", serverID: serverID, connectionHash: "h1")
         }
-        await Task.yield()
+        await fulfillment(of: [readEnqueued], timeout: 5)
         store2.enqueueSaveDashboard(makeSnap(uid: "B", title: "B1"), connectionHash: "h1")
         store2.enqueueSaveDashboard(makeSnap(uid: "C", title: "C1"), connectionHash: "h1")
         store2.enqueueSaveDashboard(makeSnap(uid: "D", title: "D1"), connectionHash: "h1")
@@ -2612,7 +2647,7 @@ final class GirafanaTests: XCTestCase {
                 if n == 1 {
                     return await gateA.pause()
                 }
-                return VerifiedServerCredentials(hasCredentials: false, connectionHash: nil)
+                return .missing
             }
             return await AppState.defaultCredentialVerifier(for: profile, store: store)
         }
@@ -2627,10 +2662,50 @@ final class GirafanaTests: XCTestCase {
         XCTAssertNil(resultB)
 
         // Check A now resumes returning stale valid credentials: must be dropped by per-server token & revision.
-        gateA.resume(returning: VerifiedServerCredentials(hasCredentials: true, connectionHash: hashB))
+        gateA.resume(returning: .verified(connectionHash: hashB))
         let resultA = await checkA.value
         XCTAssertNil(resultA)
         XCTAssertNil(state.resolvedConnectionHash(for: serverB.id))
+    }
+
+    @MainActor
+    func testTransientKeychainErrorPreservesServerCacheForRetry() async throws {
+        let suiteName = "app.girafana.tests.transientkc.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-transientkc-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let server = ServerProfile(name: "Prod", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(server, token: "glsa_valid", makeActive: true)
+
+        let state = AppState(store: credStore, cacheStore: diskStore) { _, _ in
+            .transientError
+        }
+        let hashBefore = try XCTUnwrap(state.resolvedConnectionHash(for: server.id))
+        let snap = CachedDashboardState(
+            serverID: server.id,
+            dashboardUID: "keep-me",
+            document: DashboardDocument(uid: "keep-me", title: "Keep Me", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date()
+        )
+        state.cacheDashboard(snap)
+        await diskStore.drain()
+
+        // Foreground credential check hits a transient Keychain error: cache & auth state must stay intact.
+        await state.refreshActiveServerConnectionHashIfNeeded()
+        XCTAssertTrue(state.hasToken)
+        XCTAssertEqual(state.resolvedConnectionHash(for: server.id), hashBefore)
+        XCTAssertNotNil(state.cachedDashboard(for: "keep-me", serverID: server.id))
+        let diskStillPresent = await diskStore.loadDashboard(uid: "keep-me", serverID: server.id, connectionHash: hashBefore)
+        XCTAssertEqual(diskStillPresent?.document.title, "Keep Me")
     }
 
     func testFreshSnapshotReuseDetectsIncompleteVariableOptions() throws {
@@ -2789,7 +2864,7 @@ final class GirafanaTests: XCTestCase {
         XCTAssertNil(diskWhileSuspended)
 
         // Complete verification with missing/revoked credentials: cache remains locked out.
-        gate.resume(returning: VerifiedServerCredentials(hasCredentials: false, connectionHash: nil))
+        gate.resume(returning: .missing)
         await switchTask.value
         XCTAssertFalse(state.hasToken)
         XCTAssertTrue(state.dashboards.isEmpty)
