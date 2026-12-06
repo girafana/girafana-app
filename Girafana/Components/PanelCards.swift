@@ -33,12 +33,21 @@ struct InspectedTableRow: Identifiable, Hashable {
 
 // MARK: - 1. Stat Card (Single KPI + Optional Inline Sparkline, or Multi-Series Status List)
 
-struct StatPanelCard: View {
+struct StatPanelCard: View, Equatable {
+    var pinConfig: PinnedPanelConfig? = nil
     let title: String
     let data: PanelRenderData?
     let metrics: DisplayMetrics
     let isPinned: Bool
     let onTogglePin: () -> Void
+
+    nonisolated static func == (lhs: StatPanelCard, rhs: StatPanelCard) -> Bool {
+        lhs.pinConfig == rhs.pinConfig
+            && lhs.title == rhs.title
+            && lhs.data == rhs.data
+            && lhs.metrics == rhs.metrics
+            && lhs.isPinned == rhs.isPinned
+    }
 
     /// A card listing several values is titled like the other full-width cards; a single
     /// KPI tile keeps the quieter title so its number leads.
@@ -182,7 +191,8 @@ struct StatPanelCard: View {
 
 // MARK: - 2. Radial Arc Gauge Card
 
-struct GaugePanelCard: View {
+struct GaugePanelCard: View, Equatable {
+    var pinConfig: PinnedPanelConfig? = nil
     let title: String
     let data: PanelRenderData?
     let metrics: DisplayMetrics
@@ -190,6 +200,14 @@ struct GaugePanelCard: View {
     let onTogglePin: () -> Void
 
     @State private var cardWidth: CGFloat = 340
+
+    nonisolated static func == (lhs: GaugePanelCard, rhs: GaugePanelCard) -> Bool {
+        lhs.pinConfig == rhs.pinConfig
+            && lhs.title == rhs.title
+            && lhs.data == rhs.data
+            && lhs.metrics == rhs.metrics
+            && lhs.isPinned == rhs.isPinned
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -289,12 +307,21 @@ struct GaugePanelCard: View {
 
 // MARK: - 3. Horizontal Bar Gauge Card
 
-struct BarGaugePanelCard: View {
+struct BarGaugePanelCard: View, Equatable {
+    var pinConfig: PinnedPanelConfig? = nil
     let title: String
     let data: PanelRenderData?
     let metrics: DisplayMetrics
     let isPinned: Bool
     let onTogglePin: () -> Void
+
+    nonisolated static func == (lhs: BarGaugePanelCard, rhs: BarGaugePanelCard) -> Bool {
+        lhs.pinConfig == rhs.pinConfig
+            && lhs.title == rhs.title
+            && lhs.data == rhs.data
+            && lhs.metrics == rhs.metrics
+            && lhs.isPinned == rhs.isPinned
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -366,7 +393,8 @@ struct BarGaugePanelCard: View {
 
 // MARK: - 4. Pie / Donut Chart Card (Swift Charts SectorMark)
 
-struct PieChartPanelCard: View {
+struct PieChartPanelCard: View, Equatable {
+    var pinConfig: PinnedPanelConfig? = nil
     let title: String
     let data: PanelRenderData?
     let metrics: DisplayMetrics
@@ -374,6 +402,14 @@ struct PieChartPanelCard: View {
     let onTogglePin: () -> Void
 
     @State private var useHorizontalLayout = false
+
+    nonisolated static func == (lhs: PieChartPanelCard, rhs: PieChartPanelCard) -> Bool {
+        lhs.pinConfig == rhs.pinConfig
+            && lhs.title == rhs.title
+            && lhs.data == rhs.data
+            && lhs.metrics == rhs.metrics
+            && lhs.isPinned == rhs.isPinned
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -491,7 +527,8 @@ struct PieChartPanelCard: View {
 
 // MARK: - 5. Time Series Card (Interactive Swift Charts)
 
-struct TimeSeriesPanelCard: View {
+struct TimeSeriesPanelCard: View, Equatable {
+    let pinConfig: PinnedPanelConfig?
     let title: String
     let data: PanelRenderData?
     let metrics: DisplayMetrics
@@ -502,10 +539,9 @@ struct TimeSeriesPanelCard: View {
 
     @State private var selectedDate: Date?
     @State private var liveChartHeight: CGFloat?
-    @State private var dragStartHeight: CGFloat?
-    @State private var isHoveringResizeEdge = false
 
     init(
+        pinConfig: PinnedPanelConfig? = nil,
         title: String,
         data: PanelRenderData?,
         metrics: DisplayMetrics,
@@ -515,6 +551,7 @@ struct TimeSeriesPanelCard: View {
         onCommitChartHeight: ((CGFloat?) -> Void)? = nil,
         onTogglePin: @escaping () -> Void
     ) {
+        self.pinConfig = pinConfig
         self.title = title
         self.data = data
         self.metrics = metrics
@@ -523,6 +560,15 @@ struct TimeSeriesPanelCard: View {
         self.onCommitChartHeight = onCommitChartHeight
         self.onTogglePin = onTogglePin
         _selectedDate = State(initialValue: initialSelectedDate)
+    }
+
+    nonisolated static func == (lhs: TimeSeriesPanelCard, rhs: TimeSeriesPanelCard) -> Bool {
+        lhs.pinConfig == rhs.pinConfig
+            && lhs.title == rhs.title
+            && lhs.data == rhs.data
+            && lhs.metrics == rhs.metrics
+            && lhs.isPinned == rhs.isPinned
+            && lhs.customChartHeight == rhs.customChartHeight
     }
 
     private var effectiveChartHeight: CGFloat {
@@ -838,53 +884,14 @@ struct TimeSeriesPanelCard: View {
         .girafanaCard()
         .overlay(alignment: .bottom) {
             if let onCommitChartHeight {
-                chartHeightResizeHandle(onCommit: onCommitChartHeight)
+                ChartHeightResizeHandle(
+                    currentHeight: effectiveChartHeight,
+                    hasCustomHeight: customChartHeight != nil,
+                    onLiveHeightChange: { liveChartHeight = $0 },
+                    onCommit: onCommitChartHeight
+                )
             }
         }
-    }
-
-    private func chartHeightResizeHandle(onCommit: @escaping (CGFloat?) -> Void) -> some View {
-        let isActive = isHoveringResizeEdge || dragStartHeight != nil
-        return ZStack {
-            Capsule()
-                .fill(isActive ? Color.accentColor.opacity(0.75) : Color.secondary.opacity(customChartHeight != nil ? 0.35 : 0.0))
-                .frame(width: isActive ? 42 : 28, height: 3)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 12)
-        .contentShape(Rectangle())
-        .girafanaRowResizeCursor()
-        #if os(macOS)
-        .onHover { hovering in
-            isHoveringResizeEdge = hovering
-        }
-        #endif
-        .onTapGesture(count: 2) {
-            liveChartHeight = nil
-            dragStartHeight = nil
-            onCommit(nil)
-        }
-        #if !os(tvOS)
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                .onChanged { value in
-                    let base = dragStartHeight ?? effectiveChartHeight
-                    if dragStartHeight == nil {
-                        dragStartHeight = base
-                    }
-                    let clamped = CGFloat(DashboardLayoutState.clampPanelHeight(Double(base + value.translation.height)))
-                    liveChartHeight = clamped
-                }
-                .onEnded { value in
-                    let base = dragStartHeight ?? effectiveChartHeight
-                    dragStartHeight = nil
-                    let final = CGFloat(DashboardLayoutState.clampPanelHeight(Double(base + value.translation.height)))
-                    liveChartHeight = nil
-                    onCommit(final)
-                }
-        )
-        #endif
-        .help("Drag vertically to resize chart height · Double-click to reset")
     }
 
     @ViewBuilder
@@ -980,7 +987,23 @@ struct TimeSeriesPanelCard: View {
     }
 
     private func nearestPoint(in series: TimeSeriesLine, to date: Date) -> TimeSeriesPoint? {
-        series.points.min(by: { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) })
+        let pts = series.points
+        guard !pts.isEmpty else { return nil }
+        let target = date.timeIntervalSince1970
+        var low = 0
+        var high = pts.count - 1
+        while low < high {
+            let mid = (low + high) >> 1
+            if pts[mid].date.timeIntervalSince1970 < target {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        if low == 0 { return pts[0] }
+        let prev = pts[low - 1]
+        let curr = pts[low]
+        return abs(prev.date.timeIntervalSince1970 - target) <= abs(curr.date.timeIntervalSince1970 - target) ? prev : curr
     }
 
     private func nearestSampleDate(in lines: [TimeSeriesLine], to date: Date) -> Date? {
@@ -1080,6 +1103,62 @@ struct TimeSeriesPanelCard: View {
             return scrubTimeFormatter.string(from: date)
         }
         return xAxisTimeFormatter.string(from: date)
+    }
+}
+
+/// Isolated hover/drag resize handle so macOS pointer hover while scrolling never invalidates
+/// `TimeSeriesPanelCard`'s Swift Chart layout.
+private struct ChartHeightResizeHandle: View {
+    let currentHeight: CGFloat
+    let hasCustomHeight: Bool
+    let onLiveHeightChange: (CGFloat?) -> Void
+    let onCommit: (CGFloat?) -> Void
+
+    @State private var isHovering = false
+    @State private var dragStartHeight: CGFloat?
+
+    var body: some View {
+        let isActive = isHovering || dragStartHeight != nil
+        ZStack {
+            Capsule()
+                .fill(isActive ? Color.accentColor.opacity(0.75) : Color.secondary.opacity(hasCustomHeight ? 0.35 : 0.0))
+                .frame(width: isActive ? 42 : 28, height: 3)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 12)
+        .contentShape(Rectangle())
+        .girafanaRowResizeCursor()
+        #if os(macOS)
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        #endif
+        .onTapGesture(count: 2) {
+            dragStartHeight = nil
+            onLiveHeightChange(nil)
+            onCommit(nil)
+        }
+        #if !os(tvOS)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .onChanged { value in
+                    let base = dragStartHeight ?? currentHeight
+                    if dragStartHeight == nil {
+                        dragStartHeight = base
+                    }
+                    let clamped = CGFloat(DashboardLayoutState.clampPanelHeight(Double(base + value.translation.height)))
+                    onLiveHeightChange(clamped)
+                }
+                .onEnded { value in
+                    let base = dragStartHeight ?? currentHeight
+                    dragStartHeight = nil
+                    let final = CGFloat(DashboardLayoutState.clampPanelHeight(Double(base + value.translation.height)))
+                    onLiveHeightChange(nil)
+                    onCommit(final)
+                }
+        )
+        #endif
+        .help("Drag vertically to resize chart height · Double-click to reset")
     }
 }
 

@@ -17,7 +17,7 @@ struct DashboardsView: View {
     @Environment(\.girafanaUsesTabBar) private var usesTabBar
     @State private var searchText = ""
     @State private var navPath: [DashboardSummary] = []
-    @State private var splitSelection: DashboardSummary?
+    @State private var splitSelectionUID: String?
     @State private var showingConnectServer = false
     @State private var liveSidebarWidth: CGFloat?
     @State private var paneWidth: CGFloat = 0
@@ -97,8 +97,12 @@ struct DashboardsView: View {
                             onResetWidth: { appState.setDashboardSidebarWidth(nil) }
                         )
                         Group {
-                            if let selected = splitSelection ?? defaultDashboard {
-                                DashboardDetailView(summary: selected)
+                            if let selected = selectedSplitDashboard ?? defaultDashboard {
+                                DashboardDetailView(
+                                    summary: selected,
+                                    initialSnapshot: appState.cachedDashboard(for: selected.uid),
+                                    initialConnectionRevision: appState.connectionRevision(for: appState.activeServerID)
+                                )
                             } else {
                                 ContentUnavailableView(
                                     "Select a Dashboard",
@@ -138,22 +142,27 @@ struct DashboardsView: View {
             }
         }
         .onChange(of: appState.activeServerID) { _, _ in
-            splitSelection = nil
+            splitSelectionUID = defaultDashboard?.uid
+            if isWideLayout {
+                appState.activeDashboardUID = splitSelectionUID
+            }
             navPath = []
             searchText = ""
         }
-        .onChange(of: splitSelection) { _, newSelection in
-            guard let uid = newSelection?.uid else { return }
+        .onChange(of: splitSelectionUID) { _, newUID in
+            guard let uid = newUID else { return }
             let picked = uid != appState.activeDashboardUID
             appState.activeDashboardUID = uid
             appState.setLastSelectedDashboardUID(uid)
             if picked { onPick?() }
         }
         .onChange(of: appState.activeDashboardUID) { _, uid in
-            // Rotation and the dashboard itself move the active dashboard; keep the list's
-            // selection on it.
-            guard layout == .listColumn, let uid, splitSelection?.uid != uid else { return }
-            splitSelection = appState.dashboards.first(where: { $0.uid == uid })
+            // Rotation, keyboard shortcuts, and the dashboard pager move the active dashboard;
+            // keep the list's selection synced on both Mac and iPad.
+            guard isWideLayout, let uid, splitSelectionUID != uid else { return }
+            if appState.dashboards.contains(where: { $0.uid == uid }) {
+                splitSelectionUID = uid
+            }
         }
         .onChange(of: navPath) { _, newPath in
             if let last = newPath.last {
@@ -167,19 +176,19 @@ struct DashboardsView: View {
             openPendingDashboard(uid)
         }
         .onChange(of: appState.dashboards) { _, _ in
-            if splitSelection == nil || !appState.dashboards.contains(where: { $0.uid == splitSelection?.uid }) {
-                splitSelection = defaultDashboard
+            if splitSelectionUID == nil || !appState.dashboards.contains(where: { $0.uid == splitSelectionUID }) {
+                splitSelectionUID = defaultDashboard?.uid
                 if isWideLayout {
-                    appState.activeDashboardUID = splitSelection?.uid
+                    appState.activeDashboardUID = splitSelectionUID
                 }
             }
             openPendingDashboard(appState.pendingDashboardUID)
         }
         .onAppear {
-            if splitSelection == nil {
-                splitSelection = defaultDashboard
+            if splitSelectionUID == nil {
+                splitSelectionUID = defaultDashboard?.uid
                 if isWideLayout {
-                    appState.activeDashboardUID = splitSelection?.uid
+                    appState.activeDashboardUID = splitSelectionUID
                 }
             }
             openPendingDashboard(appState.pendingDashboardUID)
@@ -269,6 +278,11 @@ struct DashboardsView: View {
         .accessibilityValue(appState.isRotating ? "\(appState.rotationSecondsRemaining)s" : "")
     }
 
+    private var selectedSplitDashboard: DashboardSummary? {
+        guard let uid = splitSelectionUID else { return nil }
+        return appState.dashboards.first(where: { $0.uid == uid })
+    }
+
     private var defaultDashboard: DashboardSummary? {
         if let savedUID = appState.lastSelectedDashboardUID(),
            let match = appState.dashboards.first(where: { $0.uid == savedUID })
@@ -284,7 +298,7 @@ struct DashboardsView: View {
             appState.activeDashboardUID = target.uid
             appState.setLastSelectedDashboardUID(target.uid)
             if isWideLayout {
-                splitSelection = target
+                splitSelectionUID = target.uid
             } else if navPath.isEmpty {
                 navPath = [target]
             }
@@ -293,9 +307,9 @@ struct DashboardsView: View {
     }
 
     /// The dashboard list beside the open dashboard on Mac and iPad. `List(selection:)` handles
-    /// the taps natively (see `dashboardRow`).
+    /// selection natively via each dashboard's stable `uid` (matching `DashboardSummary.ID`).
     private var dashboardListPane: some View {
-        List(selection: $splitSelection) {
+        List(selection: $splitSelectionUID) {
             dashboardListContent(isSplit: true)
         }
         #if os(macOS)
@@ -452,7 +466,7 @@ struct DashboardsView: View {
     @ViewBuilder
     private func dashboardRow(_ dash: DashboardSummary, isSplit: Bool, isPinned: Bool) -> some View {
         let isFav = appState.favorites.contains(dash.uid)
-        let isSelected = isSplit && splitSelection == dash
+        let isSelected = isSplit && splitSelectionUID == dash.uid
         let rowContent = DashboardRowContent(
             dash: dash,
             iconName: dash.iconName,
@@ -464,18 +478,27 @@ struct DashboardsView: View {
 
         Group {
             if isSplit {
-                // Let List(selection:) handle the tap natively. Setting splitSelection from a
-                // Button makes the List treat it as a programmatic change and scroll the
-                // selected row to the middle, which jumps the sidebar under the finger.
+                // Let List(selection:) handle selection natively without a macOS TapGesture
+                // intercepting NSTableView clicks. On iPad portrait (`onPick != nil`), re-tapping
+                // the already-selected row still dismisses the overlaying column.
+                #if os(iOS)
+                if let onPick {
+                    rowContent
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(TapGesture().onEnded {
+                            if splitSelectionUID == dash.uid { onPick() }
+                        })
+                } else {
+                    rowContent
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                #else
                 rowContent
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
-                    // Tapping the open dashboard again also reveals it (iPad portrait), where a
-                    // selection change alone would not fire.
-                    .simultaneousGesture(TapGesture().onEnded {
-                        if splitSelection == dash { onPick?() }
-                    })
-                    .tag(dash)
+                #endif
             } else {
                 NavigationLink(value: dash) {
                     rowContent
@@ -536,6 +559,7 @@ struct DashboardsView: View {
                 Label("Start Rotation Here", systemImage: "play.rectangle")
             }
         }
+        .tag(dash.uid)
     }
 }
 

@@ -29,6 +29,31 @@ struct CachedDashboardState {
     var timeRange: TimeRangePreset
     var loadDurationMs: Int?
     var updatedAt: Date
+    var documentFetchedAt: Date
+
+    init(
+        serverID: UUID?,
+        dashboardUID: String,
+        document: DashboardDocument,
+        panelData: [Int: PanelRenderData],
+        variableValues: [String: String],
+        dynamicVariableOptions: [String: [String]],
+        timeRange: TimeRangePreset,
+        loadDurationMs: Int?,
+        updatedAt: Date,
+        documentFetchedAt: Date? = nil
+    ) {
+        self.serverID = serverID
+        self.dashboardUID = dashboardUID
+        self.document = document
+        self.panelData = panelData
+        self.variableValues = variableValues
+        self.dynamicVariableOptions = dynamicVariableOptions
+        self.timeRange = timeRange
+        self.loadDurationMs = loadDurationMs
+        self.updatedAt = updatedAt
+        self.documentFetchedAt = documentFetchedAt ?? updatedAt
+    }
 }
 
 @MainActor
@@ -109,11 +134,14 @@ final class AppState {
     private var lastAlertsRefreshByServer: [UUID: Date] = [:]
     private var cachedPrometheusUIDsByServer: [UUID: [String]] = [:]
     private var layoutSaveTask: Task<Void, Never>?
+    private(set) var serverConnectionRevisions: [UUID: Int] = [:]
+    private(set) var globalConnectionRevision: Int = 0
+    @ObservationIgnored private var connectionRevisionCounter: Int = 0
     @ObservationIgnored private var dashboardCache: [String: CachedDashboardState] = [:]
     @ObservationIgnored private var dashboardCacheOrder: [String] = []
     private static let maxCachedDashboards = 10
 
-    private let store = CredentialStore.shared
+    private let store: CredentialStore
     private let syncEngine = CloudSyncEngine.shared
 
     var activeServer: ServerProfile? {
@@ -258,7 +286,8 @@ final class AppState {
         return min(1, max(0, elapsed / total))
     }
 
-    init() {
+    init(store: CredentialStore = .shared) {
+        self.store = store
         reloadFromStore()
     }
 
@@ -404,20 +433,42 @@ final class AppState {
         }
     }
 
+    private func serverConnectionKey(_ profile: ServerProfile) -> String {
+        let url = profile.normalizedBaseURL?.absoluteString ?? profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = profile.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return "\(url)|\(profile.authMethod.rawValue)|\(user)|\(profile.allowInvalidTLS ? "1" : "0")"
+    }
+
     private func applyICloudSyncResult(previousActiveID: UUID?) {
         let wasConfigured = isConfigured
+        let previousKeys = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, serverConnectionKey($0)) })
         reloadFromStore()
         let validServerIDs = Set(servers.map(\.id))
         alertsByServer = alertsByServer.filter { validServerIDs.contains($0.key) }
         cachedPrometheusUIDsByServer = cachedPrometheusUIDsByServer.filter { validServerIDs.contains($0.key) }
         lastAlertsRefreshByServer = lastAlertsRefreshByServer.filter { validServerIDs.contains($0.key) }
         pruneDashboardCache(keepingServerIDs: validServerIDs)
+
+        var activeConnectionChanged = false
+        for server in servers {
+            if let oldKey = previousKeys[server.id], oldKey != serverConnectionKey(server) {
+                clearDashboardCache(for: server.id)
+                if server.id == activeServerID {
+                    activeConnectionChanged = true
+                }
+            }
+        }
+        if !wasConfigured && isConfigured, let sid = activeServerID {
+            clearDashboardCache(for: sid)
+            activeConnectionChanged = true
+        }
+
         reloadWidgets()
         scheduleRelayRefresh()
         Task { await reconcileNotifications() }
 
         let activeChanged = (previousActiveID != activeServerID)
-        if activeChanged || (!wasConfigured && isConfigured) {
+        if activeChanged || activeConnectionChanged || (!wasConfigured && isConfigured) {
             if !isConfigured {
                 dashboards = []
                 datasources = []
@@ -467,12 +518,32 @@ final class AppState {
 
     // MARK: - In-Memory Dashboard Cache
 
+    func connectionRevision(for serverID: UUID?) -> Int {
+        let targetID = serverID ?? activeServerID
+        let serverRev = targetID.flatMap { serverConnectionRevisions[$0] } ?? 0
+        return max(globalConnectionRevision, serverRev)
+    }
+
+    private func bumpConnectionRevision(for serverID: UUID?) {
+        connectionRevisionCounter += 1
+        if let serverID {
+            serverConnectionRevisions[serverID] = connectionRevisionCounter
+        } else {
+            globalConnectionRevision = connectionRevisionCounter
+            serverConnectionRevisions.removeAll()
+        }
+    }
+
     func cachedDashboard(for dashboardUID: String, serverID: UUID? = nil) -> CachedDashboardState? {
         let key = dashboardLayoutKey(for: dashboardUID, serverID: serverID)
         return dashboardCache[key]
     }
 
-    func cacheDashboard(_ snapshot: CachedDashboardState) {
+    func cacheDashboard(_ snapshot: CachedDashboardState, expectedRevision: Int? = nil) {
+        let targetServerID = snapshot.serverID ?? activeServerID
+        if let expectedRevision, connectionRevision(for: targetServerID) != expectedRevision {
+            return
+        }
         let key = dashboardLayoutKey(for: snapshot.dashboardUID, serverID: snapshot.serverID)
         dashboardCache[key] = snapshot
         dashboardCacheOrder.removeAll { $0 == key }
@@ -484,6 +555,7 @@ final class AppState {
     }
 
     func clearDashboardCache(for serverID: UUID? = nil) {
+        bumpConnectionRevision(for: serverID)
         if let serverID {
             let removedKeys = Set(dashboardCache.compactMap { $0.value.serverID == serverID ? $0.key : nil })
             for key in removedKeys {
@@ -497,6 +569,10 @@ final class AppState {
     }
 
     private func pruneDashboardCache(keepingServerIDs validServerIDs: Set<UUID>) {
+        let removedServerIDs = Set(dashboardCache.values.compactMap(\.serverID)).subtracting(validServerIDs)
+        for sid in removedServerIDs {
+            bumpConnectionRevision(for: sid)
+        }
         let removedKeys = Set(dashboardCache.compactMap { key, snapshot in
             if let sid = snapshot.serverID, !validServerIDs.contains(sid) { return key }
             return nil
@@ -902,8 +978,17 @@ final class AppState {
         }
         // A sign-in that was given up on (a deadline, a closed form) saves nothing.
         try Task.checkCancellation()
+        let previousProfile = servers.first(where: { $0.id == savedProfile.id })
+        let previousCreds = storedCredentials(for: savedProfile.id)
+        let nextHeaderPairs = cleanedHeaders.map { StoredCredentials.Header(name: $0.trimmedName, value: $0.trimmedValue) }
+        let connectionChanged = previousProfile.map { serverConnectionKey($0) != serverConnectionKey(savedProfile) } ?? true
+            || previousCreds.token != cleanSecret
+            || previousCreds.headers != nextHeaderPairs
+
         store.upsertServer(savedProfile, token: cleanSecret, customHeaders: cleanedHeaders, makeActive: makeActive)
-        clearDashboardCache(for: savedProfile.id)
+        if connectionChanged {
+            clearDashboardCache(for: savedProfile.id)
+        }
         // Connecting a real server cleanly exits temporary Demo Mode so Demo never lingers in the server list
         if hasDemoServer {
             store.removeServer(id: ServerProfile.demoServerID)
@@ -1027,8 +1112,10 @@ final class AppState {
         // A sign-in that was given up on (a deadline, a closed form) saves nothing.
         try Task.checkCancellation()
         let now = storedCredentials(for: id)
+        var credentialsChanged = false
         if target.authMethod != .anonymous, now.token == startedFrom.token, now.token != cleanSecret {
             store.saveToken(cleanSecret, for: id)
+            credentialsChanged = true
         }
         // Headers are written only when they were changed in the form: saving none would delete
         // the ones that came along on every device, and saving the ones the form started with
@@ -1036,6 +1123,10 @@ final class AppState {
         let typedHeaders = headers.map { StoredCredentials.Header(name: $0.name, value: $0.value) }
         if !headers.isEmpty, typedHeaders != startedFrom.headers, now.headers == startedFrom.headers {
             store.saveCustomHeaders(headers, for: id)
+            credentialsChanged = true
+        }
+        if credentialsChanged {
+            clearDashboardCache(for: id)
         }
 
         cachedPrometheusUIDsByServer[id] = sources.filter { $0.type == "prometheus" }.map(\.uid)
@@ -1151,6 +1242,13 @@ final class AppState {
     }
 
     func updateServerMetadata(_ profile: ServerProfile, customHeaders: [CustomHTTPHeader]? = nil) {
+        let previous = servers.first(where: { $0.id == profile.id })
+        let headersChanged: Bool = {
+            guard let customHeaders else { return false }
+            let next = customHeaders.filter(\.isValid).map { StoredCredentials.Header(name: $0.trimmedName, value: $0.trimmedValue) }
+            return next != storedCredentials(for: profile.id).headers
+        }()
+        let connectionChanged = previous.map { serverConnectionKey($0) != serverConnectionKey(profile) } ?? false || headersChanged
         store.upsertServer(profile, token: nil, customHeaders: customHeaders, makeActive: false)
         syncEngine.recordServerUpsert(profile)
         if isICloudSyncEnabled { lastICloudSyncDate = Date() }
@@ -1158,6 +1256,14 @@ final class AppState {
         pinnedPanels = store.loadPinnedPanels()
         pinnedDashboards = store.loadPinnedDashboards()
         notificationPrefs = store.loadNotificationPreferences()
+        if connectionChanged {
+            clearDashboardCache(for: profile.id)
+            if profile.id == activeServerID {
+                hasToken = store.hasCredentials(for: profile)
+                refreshNonce += 1
+                Task { await refreshAll() }
+            }
+        }
         validateSelectedTab()
         reloadWidgets()
         Task { await reconcileNotifications() }
@@ -1222,11 +1328,31 @@ final class AppState {
         }
     }
 
+    private nonisolated static func fetchCatalog(
+        client: GrafanaClient
+    ) async throws -> (
+        dashboards: [DashboardSummary],
+        datasources: [DatasourceInfo],
+        prometheusUIDs: [String],
+        defaultLokiUID: String?
+    ) {
+        async let fetchedDashboards = client.listDashboards()
+        async let fetchedDatasources = client.listDatasources()
+        let (dashes, sources) = try await (fetchedDashboards, fetchedDatasources)
+        let sorted = dashes.sorted {
+            $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+        }
+        let promUIDs = sources.filter { $0.type == "prometheus" }.map(\.uid)
+        let lokiUID = sources.first(where: { $0.type == "loki" })?.uid
+        return (sorted, sources, promUIDs, lokiUID)
+    }
+
     func refreshAll() async {
         guard isConfigured, let targetServerID = activeServerID else { return }
         activeRefreshTask?.cancel()
         activeRefreshGeneration += 1
         let generation = activeRefreshGeneration
+        let expectedRevision = connectionRevision(for: targetServerID)
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -1238,35 +1364,36 @@ final class AppState {
             }
             do {
                 let client = try await self.makeClientAsync(for: targetServerID)
-                guard !Task.isCancelled, self.activeServerID == targetServerID else { return }
-
-                async let fetchedDashboards = client.listDashboards()
-                async let fetchedDatasources = client.listDatasources()
-                let (dashes, sources) = try await (fetchedDashboards, fetchedDatasources)
-
-                // Guard against server switch or newer refresh completing while this request was in flight
                 guard !Task.isCancelled,
                       self.activeServerID == targetServerID,
-                      self.activeRefreshGeneration == generation
+                      self.connectionRevision(for: targetServerID) == expectedRevision
                 else { return }
 
-                self.dashboards = dashes.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+                // Fetch, sort, and derive datasource indices off `@MainActor` with structured cancellation.
+                let fetched = try await Self.fetchCatalog(client: client)
+
+                // Guard against server switch, connection edit, or newer refresh while in flight.
+                guard !Task.isCancelled,
+                      self.activeServerID == targetServerID,
+                      self.activeRefreshGeneration == generation,
+                      self.connectionRevision(for: targetServerID) == expectedRevision
+                else { return }
+
+                if self.dashboards != fetched.dashboards {
+                    self.dashboards = fetched.dashboards
+                }
                 self.refreshPinnedDashboardMetadata(for: targetServerID, dashboards: self.dashboards)
-                self.datasources = sources
-                self.cachedPrometheusUIDsByServer[targetServerID] = sources
-                    .filter { $0.type == "prometheus" }
-                    .map(\.uid)
-                if var current = self.activeServer, current.defaultLokiUID == nil,
-                   let loki = sources.first(where: { $0.type == "loki" })?.uid
+                if self.datasources != fetched.datasources {
+                    self.datasources = fetched.datasources
+                }
+                self.cachedPrometheusUIDsByServer[targetServerID] = fetched.prometheusUIDs
+                if let loki = fetched.defaultLokiUID,
+                   let idx = self.servers.firstIndex(where: { $0.id == targetServerID }),
+                   self.servers[idx].defaultLokiUID == nil,
+                   self.connectionRevision(for: targetServerID) == expectedRevision
                 {
-                    current.defaultLokiUID = loki
-                    let updated = current
-                    let storeRef = self.store
-                    Task.detached(priority: .utility) {
-                        storeRef.upsertServer(updated, makeActive: false)
-                    }
-                    if let idx = self.servers.firstIndex(where: { $0.id == updated.id }) {
-                        self.servers[idx] = updated
+                    if self.store.updateDefaultLokiUIDIfUnset(loki, for: targetServerID) {
+                        self.servers[idx].defaultLokiUID = loki
                     }
                 }
                 self.lastError = nil
