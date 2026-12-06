@@ -8,7 +8,7 @@ import Security
 public final class CredentialStore: Sendable {
     public static let shared = CredentialStore()
 
-    private static let notificationStateLock = NSRecursiveLock()
+    private static let stateLock = NSRecursiveLock()
 
     private let service: String
     private let suiteName: String?
@@ -180,63 +180,72 @@ public final class CredentialStore: Sendable {
 
     // MARK: - Multi-Server Registry & Migration
 
+    /// Serializes multi-server registry read-modify-writes (and notification state commits) under a
+    /// single recursive lock so concurrent MainActor edits and detached iCloud syncs never clobber
+    /// each other or deadlock on lock ordering.
+    public func withRegistryState<T>(_ body: () -> T) -> T {
+        Self.stateLock.withLock(body)
+    }
+
     private func loadRegistry() -> ServerRegistry {
-        if let data = loadKeychainData(account: serversAccount),
-           let registry = try? JSONDecoder().decode(ServerRegistry.self, from: data)
-        {
-            return registry
-        }
-        if let data = defaults.data(forKey: serversAccount),
-           let registry = try? JSONDecoder().decode(ServerRegistry.self, from: data)
-        {
-            return registry
-        }
-
-        // Seamless one-time migration from legacy single-server config + token
-        if let legacy = loadLegacyConfig() {
-            let migrated = ServerProfile(
-                name: legacy.normalizedBaseURL?.host ?? "Grafana",
-                baseURL: legacy.baseURL,
-                defaultLokiUID: legacy.defaultLokiUID
-            )
-            let registry = ServerRegistry(servers: [migrated], activeServerID: migrated.id)
-            saveRegistry(registry)
-
-            if let legacyToken = loadLegacyToken(), !legacyToken.isEmpty {
-                saveToken(legacyToken, for: migrated.id)
+        withRegistryState {
+            if let data = loadKeychainData(account: serversAccount),
+               let registry = try? JSONDecoder().decode(ServerRegistry.self, from: data)
+            {
+                return registry
+            }
+            if let data = defaults.data(forKey: serversAccount),
+               let registry = try? JSONDecoder().decode(ServerRegistry.self, from: data)
+            {
+                return registry
             }
 
-            // Migrate legacy favorites to the migrated server scope
-            if let legacyFavs = defaults.stringArray(forKey: legacyFavoritesKey), !legacyFavs.isEmpty {
-                defaults.set(legacyFavs, forKey: favoritesKey(for: migrated.id))
-            }
+            // Seamless one-time migration from legacy single-server config + token
+            if let legacy = loadLegacyConfig() {
+                let migrated = ServerProfile(
+                    name: legacy.normalizedBaseURL?.host ?? "Grafana",
+                    baseURL: legacy.baseURL,
+                    defaultLokiUID: legacy.defaultLokiUID
+                )
+                let registry = ServerRegistry(servers: [migrated], activeServerID: migrated.id)
+                saveRegistry(registry)
 
-            // Backfill legacy pinned panels with migrated serverID so widgets stay bound cleanly
-            let legacyPins = loadPinnedPanels()
-            if legacyPins.contains(where: { $0.serverID == nil }) {
-                let updatedPins = legacyPins.map { pin -> PinnedPanelConfig in
-                    guard pin.serverID == nil else { return pin }
-                    return PinnedPanelConfig(
-                        serverID: migrated.id,
-                        serverName: migrated.displayName,
-                        dashboardUID: pin.dashboardUID,
-                        dashboardTitle: pin.dashboardTitle,
-                        panelID: pin.panelID,
-                        panelTitle: pin.panelTitle,
-                        timeRange: pin.timeRange
-                    )
+                if let legacyToken = loadLegacyToken(), !legacyToken.isEmpty {
+                    saveToken(legacyToken, for: migrated.id)
                 }
-                savePinnedPanels(updatedPins)
+
+                // Migrate legacy favorites to the migrated server scope
+                if let legacyFavs = defaults.stringArray(forKey: legacyFavoritesKey), !legacyFavs.isEmpty {
+                    defaults.set(legacyFavs, forKey: favoritesKey(for: migrated.id))
+                }
+
+                // Backfill legacy pinned panels with migrated serverID so widgets stay bound cleanly
+                let legacyPins = loadPinnedPanels()
+                if legacyPins.contains(where: { $0.serverID == nil }) {
+                    let updatedPins = legacyPins.map { pin -> PinnedPanelConfig in
+                        guard pin.serverID == nil else { return pin }
+                        return PinnedPanelConfig(
+                            serverID: migrated.id,
+                            serverName: migrated.displayName,
+                            dashboardUID: pin.dashboardUID,
+                            dashboardTitle: pin.dashboardTitle,
+                            panelID: pin.panelID,
+                            panelTitle: pin.panelTitle,
+                            timeRange: pin.timeRange
+                        )
+                    }
+                    savePinnedPanels(updatedPins)
+                }
+
+                return registry
             }
 
-            return registry
+            return ServerRegistry(servers: [], activeServerID: nil)
         }
-
-        return ServerRegistry(servers: [], activeServerID: nil)
     }
 
     private func saveRegistry(_ registry: ServerRegistry) {
-        withNotificationState {
+        withRegistryState {
             if let data = try? JSONEncoder().encode(registry) {
                 saveKeychainData(data, account: serversAccount)
                 defaults.set(data, forKey: serversAccount)
@@ -278,16 +287,18 @@ public final class CredentialStore: Sendable {
         customHeaders: [CustomHTTPHeader]? = nil,
         makeActive: Bool = false
     ) {
-        var registry = loadRegistry()
-        if let idx = registry.servers.firstIndex(where: { $0.id == profile.id }) {
-            registry.servers[idx] = profile
-        } else {
-            registry.servers.append(profile)
+        withRegistryState {
+            var registry = loadRegistry()
+            if let idx = registry.servers.firstIndex(where: { $0.id == profile.id }) {
+                registry.servers[idx] = profile
+            } else {
+                registry.servers.append(profile)
+            }
+            if makeActive || registry.activeServerID == nil {
+                registry.activeServerID = profile.id
+            }
+            saveRegistry(registry)
         }
-        if makeActive || registry.activeServerID == nil {
-            registry.activeServerID = profile.id
-        }
-        saveRegistry(registry)
 
         if profile.authMethod == .anonymous {
             deleteToken(for: profile.id)
@@ -335,34 +346,38 @@ public final class CredentialStore: Sendable {
     }
 
     public func setActiveServer(id: UUID) {
-        var registry = loadRegistry()
-        guard registry.servers.contains(where: { $0.id == id }) else { return }
-        registry.activeServerID = id
-        saveRegistry(registry)
+        withRegistryState {
+            var registry = loadRegistry()
+            guard registry.servers.contains(where: { $0.id == id }) else { return }
+            registry.activeServerID = id
+            saveRegistry(registry)
+        }
     }
 
     /// Updates only `defaultLokiUID` on an existing server profile if it is still unset.
     /// Never resurrects a deleted server, never overwrites edited fields, and never changes `activeServerID`.
     @discardableResult
     public func updateDefaultLokiUIDIfUnset(_ lokiUID: String, for serverID: UUID) -> Bool {
-        var registry = loadRegistry()
-        guard let idx = registry.servers.firstIndex(where: { $0.id == serverID }),
-              registry.servers[idx].defaultLokiUID == nil
-        else {
-            return false
+        withRegistryState {
+            var registry = loadRegistry()
+            guard let idx = registry.servers.firstIndex(where: { $0.id == serverID }),
+                  registry.servers[idx].defaultLokiUID == nil
+            else {
+                return false
+            }
+            registry.servers[idx].defaultLokiUID = lokiUID
+            saveRegistry(registry)
+            return true
         }
-        registry.servers[idx].defaultLokiUID = lokiUID
-        saveRegistry(registry)
-        return true
     }
 
     public func removeServer(id: UUID) {
-        var registry = loadRegistry()
-        registry.servers.removeAll { $0.id == id }
-        if registry.activeServerID == id {
-            registry.activeServerID = registry.servers.first?.id
-        }
-        withNotificationState {
+        withRegistryState {
+            var registry = loadRegistry()
+            registry.servers.removeAll { $0.id == id }
+            if registry.activeServerID == id {
+                registry.activeServerID = registry.servers.first?.id
+            }
             if registry.servers.isEmpty {
                 deleteKeychainData(account: serversAccount)
                 defaults.removeObject(forKey: serversAccount)
@@ -430,17 +445,19 @@ public final class CredentialStore: Sendable {
     }
 
     public func saveConfig(_ config: ServerConfig) {
-        if var active = activeServer() {
-            active.baseURL = config.baseURL
-            active.defaultLokiUID = config.defaultLokiUID
-            upsertServer(active, makeActive: true)
-        } else {
-            let profile = ServerProfile(
-                name: config.normalizedBaseURL?.host ?? "Grafana",
-                baseURL: config.baseURL,
-                defaultLokiUID: config.defaultLokiUID
-            )
-            upsertServer(profile, makeActive: true)
+        withRegistryState {
+            if var active = activeServer() {
+                active.baseURL = config.baseURL
+                active.defaultLokiUID = config.defaultLokiUID
+                upsertServer(active, makeActive: true)
+            } else {
+                let profile = ServerProfile(
+                    name: config.normalizedBaseURL?.host ?? "Grafana",
+                    baseURL: config.baseURL,
+                    defaultLokiUID: config.defaultLokiUID
+                )
+                upsertServer(profile, makeActive: true)
+            }
         }
     }
 
@@ -645,15 +662,8 @@ public final class CredentialStore: Sendable {
     }
 
     public func clearAll(includeICloudSecrets: Bool = false) {
-        let existingServers = loadRegistry().servers
-        for server in existingServers {
-            deleteToken(for: server.id, includeICloud: includeICloudSecrets)
-            deleteCustomHeaders(for: server.id, includeICloud: includeICloudSecrets)
-            deleteRelayWebhook(for: server.id, includeICloud: includeICloudSecrets)
-            defaults.removeObject(forKey: favoritesKey(for: server.id))
-        }
-        defaults.removeObject(forKey: relayStateKey)
-        withNotificationState {
+        let existingServers = withRegistryState { () -> [ServerProfile] in
+            let existing = loadRegistry().servers
             pruneRelayShownPushes(keepingServerIDs: [])
             deleteKeychainData(account: serversAccount, includeSynchronizable: false)
             deleteKeychainData(account: legacyTokenAccount, includeSynchronizable: false)
@@ -665,7 +675,15 @@ public final class CredentialStore: Sendable {
                 $0.seenFiringIDs = []
                 $0.lastCheckedAt = nil
             }
+            return existing
         }
+        for server in existingServers {
+            deleteToken(for: server.id, includeICloud: includeICloudSecrets)
+            deleteCustomHeaders(for: server.id, includeICloud: includeICloudSecrets)
+            deleteRelayWebhook(for: server.id, includeICloud: includeICloudSecrets)
+            defaults.removeObject(forKey: favoritesKey(for: server.id))
+        }
+        defaults.removeObject(forKey: relayStateKey)
         deleteKeychainData(account: pinnedAccount, includeSynchronizable: false)
         defaults.removeObject(forKey: legacyFavoritesKey)
         defaults.removeObject(forKey: pinnedAccount)
@@ -805,25 +823,25 @@ public final class CredentialStore: Sendable {
     /// Replaces the non-demo servers in the local registry with a cloud-merged server list
     /// while preserving the device-local active server selection and any local Demo server.
     public func applySyncedServers(_ mergedRealServers: [ServerProfile], removedIDs: Set<UUID>) {
-        var registry = loadRegistry()
-        let localDemo = registry.servers.first(where: \.isDemo)
-        var combined = mergedRealServers
-        if let localDemo {
-            combined.append(localDemo)
-        }
+        withRegistryState {
+            var registry = loadRegistry()
+            let localDemo = registry.servers.first(where: \.isDemo)
+            var combined = mergedRealServers
+            if let localDemo {
+                combined.append(localDemo)
+            }
 
-        let currentActive = registry.activeServerID
-        let nextActive: UUID?
-        if let currentActive, combined.contains(where: { $0.id == currentActive }) {
-            nextActive = currentActive
-        } else {
-            nextActive = combined.first?.id
-        }
+            let currentActive = registry.activeServerID
+            let nextActive: UUID?
+            if let currentActive, combined.contains(where: { $0.id == currentActive }) {
+                nextActive = currentActive
+            } else {
+                nextActive = combined.first?.id
+            }
 
-        registry.servers = combined
-        registry.activeServerID = nextActive
+            registry.servers = combined
+            registry.activeServerID = nextActive
 
-        withNotificationState {
             if combined.isEmpty {
                 deleteKeychainData(account: serversAccount, includeSynchronizable: false)
                 defaults.removeObject(forKey: serversAccount)
@@ -887,9 +905,9 @@ public final class CredentialStore: Sendable {
         }
     }
 
-    /// The app's poll commits and detached iCloud registry writes share this lock.
+    /// The app's poll commits, registry read-modify-writes, and detached iCloud syncs share this lock.
     func withNotificationState<T>(_ body: () -> T) -> T {
-        Self.notificationStateLock.withLock(body)
+        Self.stateLock.withLock(body)
     }
 
     @discardableResult

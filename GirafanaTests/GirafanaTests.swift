@@ -3111,6 +3111,62 @@ final class GirafanaTests: XCTestCase {
         XCTAssertNil(credStore.loadActiveServerID())
     }
 
+    func testCredentialStoreSerializesConcurrentRegistryReadModifyWrites() async {
+        let suiteName = "app.girafana.tests.reglock.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let serverCount = 24
+        let profiles = (0..<serverCount).map { idx in
+            ServerProfile(name: "Server \(idx)", baseURL: "https://s\(idx).example.com")
+        }
+
+        // Concurrently upsert distinct servers across worker tasks; serialized registry RMW must
+        // preserve every single server with zero lost writes.
+        await withTaskGroup(of: Void.self) { group in
+            for profile in profiles {
+                group.addTask {
+                    credStore.upsertServer(profile, token: "glsa_\(profile.id.uuidString)", makeActive: false)
+                    _ = credStore.updateDefaultLokiUIDIfUnset("loki-\(profile.name)", for: profile.id)
+                }
+            }
+        }
+
+        let stored = credStore.loadServers()
+        XCTAssertEqual(stored.count, serverCount)
+        for profile in profiles {
+            let match = stored.first(where: { $0.id == profile.id })
+            XCTAssertNotNil(match)
+            XCTAssertEqual(match?.defaultLokiUID, "loki-\(profile.name)")
+        }
+
+        // Verify `withRegistryState` excludes concurrent writers until the atomic block completes.
+        let gate = DispatchSemaphore(value: 0)
+        let entered = expectation(description: "Registry lock acquired")
+        let holderDone = expectation(description: "Holder finished")
+        let waiterDone = expectation(description: "Waiter finished")
+        let added = ServerProfile(name: "AfterLock", baseURL: "https://after.example.com")
+        DispatchQueue.global().async {
+            credStore.withRegistryState {
+                entered.fulfill()
+                gate.wait()
+                credStore.upsertServer(ServerProfile(name: "InsideLock", baseURL: "https://inside.example.com"), makeActive: false)
+            }
+            holderDone.fulfill()
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        DispatchQueue.global().async {
+            credStore.upsertServer(added, makeActive: false)
+            waiterDone.fulfill()
+        }
+        gate.signal()
+        await fulfillment(of: [holderDone, waiterDone], timeout: 5)
+
+        let finalServers = credStore.loadServers()
+        XCTAssertEqual(finalServers.count, serverCount + 2)
+        XCTAssertTrue(finalServers.contains(where: { $0.id == added.id }))
+    }
+
     @MainActor
     func testPanelBatchCoalescerStopsDeliveryAfterCancel() async {
         final class DeliveryRecorder: @unchecked Sendable {
