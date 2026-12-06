@@ -130,6 +130,7 @@ final class AppState {
     private let syncEngine = CloudSyncEngine.shared
     private let cacheStore: DashboardCacheStore
     private let credentialVerifier: @Sendable (ServerProfile, CredentialStore) async -> VerifiedServerCredentials
+    private let syncCredentialVerifier: @Sendable (ServerProfile, CredentialStore) -> VerifiedServerCredentials
 
     var activeServer: ServerProfile? {
         if let activeServerID, let match = servers.first(where: { $0.id == activeServerID }) {
@@ -273,94 +274,102 @@ final class AppState {
         return min(1, max(0, elapsed / total))
     }
 
+    nonisolated static func defaultSyncCredentialVerifier(
+        for profile: ServerProfile,
+        store: CredentialStore
+    ) -> VerifiedServerCredentials {
+        if profile.isDemo {
+            return .verified(connectionHash: "demo")
+        }
+        let headers: [CustomHTTPHeader]
+        switch store.loadCustomHeadersStatus(for: profile.id) {
+        case .found(let loaded):
+            headers = loaded
+        case .notFound:
+            headers = []
+        case .transientError:
+            return .transientError
+        }
+
+        switch profile.authMethod {
+        case .anonymous:
+            let hash = ServerProfile.effectiveConnectionHash(
+                profile: profile,
+                token: nil,
+                customHeaders: headers
+            )
+            return .verified(connectionHash: hash)
+        case .bearerToken:
+            switch store.loadTokenStatus(for: profile.id) {
+            case .found(let token):
+                let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return .missing }
+                let hash = ServerProfile.effectiveConnectionHash(
+                    profile: profile,
+                    token: trimmed,
+                    customHeaders: headers
+                )
+                return .verified(connectionHash: hash)
+            case .notFound:
+                return .missing
+            case .transientError:
+                return .transientError
+            }
+        case .basicAuth:
+            let user = profile.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !user.isEmpty else { return .missing }
+            switch store.loadTokenStatus(for: profile.id) {
+            case .found(let token):
+                let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return .missing }
+                let hash = ServerProfile.effectiveConnectionHash(
+                    profile: profile,
+                    token: trimmed,
+                    customHeaders: headers
+                )
+                return .verified(connectionHash: hash)
+            case .notFound:
+                return .missing
+            case .transientError:
+                return .transientError
+            }
+        }
+    }
+
     nonisolated static func defaultCredentialVerifier(
         for profile: ServerProfile,
         store: CredentialStore
     ) async -> VerifiedServerCredentials {
         await Task.detached(priority: .userInitiated) {
-            if profile.isDemo {
-                return .verified(connectionHash: "demo")
-            }
-            let headers: [CustomHTTPHeader]
-            switch store.loadCustomHeadersStatus(for: profile.id) {
-            case .found(let loaded):
-                headers = loaded
-            case .notFound:
-                headers = []
-            case .transientError:
-                return .transientError
-            }
-
-            switch profile.authMethod {
-            case .anonymous:
-                let hash = ServerProfile.effectiveConnectionHash(
-                    profile: profile,
-                    token: nil,
-                    customHeaders: headers
-                )
-                return .verified(connectionHash: hash)
-            case .bearerToken:
-                switch store.loadTokenStatus(for: profile.id) {
-                case .found(let token):
-                    let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return .missing }
-                    let hash = ServerProfile.effectiveConnectionHash(
-                        profile: profile,
-                        token: trimmed,
-                        customHeaders: headers
-                    )
-                    return .verified(connectionHash: hash)
-                case .notFound:
-                    return .missing
-                case .transientError:
-                    return .transientError
-                }
-            case .basicAuth:
-                let user = profile.username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard !user.isEmpty else { return .missing }
-                switch store.loadTokenStatus(for: profile.id) {
-                case .found(let token):
-                    let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return .missing }
-                    let hash = ServerProfile.effectiveConnectionHash(
-                        profile: profile,
-                        token: trimmed,
-                        customHeaders: headers
-                    )
-                    return .verified(connectionHash: hash)
-                case .notFound:
-                    return .missing
-                case .transientError:
-                    return .transientError
-                }
-            }
+            Self.defaultSyncCredentialVerifier(for: profile, store: store)
         }.value
     }
 
     init(
         store: CredentialStore = .shared,
         cacheStore: DashboardCacheStore = .shared,
-        credentialVerifier: (@Sendable (ServerProfile, CredentialStore) async -> VerifiedServerCredentials)? = nil
+        credentialVerifier: (@Sendable (ServerProfile, CredentialStore) async -> VerifiedServerCredentials)? = nil,
+        syncCredentialVerifier: (@Sendable (ServerProfile, CredentialStore) -> VerifiedServerCredentials)? = nil
     ) {
         self.store = store
         self.cacheStore = cacheStore
         self.credentialVerifier = credentialVerifier ?? AppState.defaultCredentialVerifier
+        self.syncCredentialVerifier = syncCredentialVerifier ?? AppState.defaultSyncCredentialVerifier
         reloadFromStore()
         if let active = activeServer, !active.isDemo, hasToken {
             scheduleCacheHydration(for: active.id)
         }
     }
 
+    private func verifyConnectionCredentialsSync(for profile: ServerProfile) -> VerifiedServerCredentials {
+        syncCredentialVerifier(profile, store)
+    }
+
     private func computeEffectiveConnectionHashSync(for profile: ServerProfile) -> String? {
-        if profile.isDemo { return "demo" }
-        guard store.hasCredentials(for: profile) else { return nil }
-        let token = profile.authMethod == .anonymous ? nil : store.loadToken(for: profile.id)
-        let headers = store.loadCustomHeaders(for: profile.id)
-        return ServerProfile.effectiveConnectionHash(
-            profile: profile,
-            token: token,
-            customHeaders: headers
-        )
+        if case .verified(let hash) = verifyConnectionCredentialsSync(for: profile) {
+            return hash
+        }
+        return nil
     }
 
     func reloadFromStore() {
@@ -369,12 +378,17 @@ final class AppState {
         let validIDs = Set(servers.map(\.id))
         verifiedConnectionHashByServer = verifiedConnectionHashByServer.filter { validIDs.contains($0.key) }
         if let active = activeServer {
-            if let hash = computeEffectiveConnectionHashSync(for: active) {
+            switch verifyConnectionCredentialsSync(for: active) {
+            case .verified(let hash):
                 hasToken = true
                 verifiedConnectionHashByServer[active.id] = hash
-            } else {
+            case .missing:
                 hasToken = false
                 verifiedConnectionHashByServer.removeValue(forKey: active.id)
+            case .transientError:
+                // Transient Keychain error (e.g. locked device): preserve any already-verified
+                // identity for this server instead of dropping auth state or purging caches.
+                hasToken = verifiedConnectionHashByServer[active.id] != nil
             }
             favorites = store.loadFavorites(for: active.id)
         } else {
@@ -592,7 +606,7 @@ final class AppState {
         }
     }
 
-    private func applyICloudSyncResult(previousActiveID: UUID?) {
+    func applyICloudSyncResult(previousActiveID: UUID?) {
         invalidateInFlightCredentialChecks()
         let wasConfigured = isConfigured
         let previousHashes = verifiedConnectionHashByServer
@@ -606,35 +620,56 @@ final class AppState {
 
         // Any surviving server whose endpoint, auth method, username, TLS setting, token, or
         // custom proxy headers changed through iCloud gets a fresh connection revision and cache
-        // invalidation.
+        // invalidation. Transient Keychain errors (e.g. locked device) never clear any cache.
         var activeConnectionChanged = false
         for server in servers {
-            let newHash = computeEffectiveConnectionHashSync(for: server)
-            if let oldHash = previousHashes[server.id] {
-                if oldHash != newHash {
+            let profileChanged = previousProfilesByID[server.id].map { oldProfile in
+                oldProfile.normalizedBaseURL != server.normalizedBaseURL
+                    || oldProfile.authMethod != server.authMethod
+                    || oldProfile.username != server.username
+                    || oldProfile.allowInvalidTLS != server.allowInvalidTLS
+            } ?? false
+
+            switch verifyConnectionCredentialsSync(for: server) {
+            case .verified(let newHash):
+                if let oldHash = previousHashes[server.id] {
+                    if oldHash != newHash {
+                        clearDashboardCache(for: server.id)
+                        if server.id == activeServerID {
+                            activeConnectionChanged = true
+                        }
+                    }
+                    if server.id == activeServerID {
+                        verifiedConnectionHashByServer[server.id] = newHash
+                    } else {
+                        verifiedConnectionHashByServer.removeValue(forKey: server.id)
+                    }
+                } else if profileChanged {
                     clearDashboardCache(for: server.id)
                     if server.id == activeServerID {
                         activeConnectionChanged = true
                     }
                 }
-                if server.id == activeServerID {
-                    if let newHash {
-                        verifiedConnectionHashByServer[server.id] = newHash
-                    } else {
-                        verifiedConnectionHashByServer.removeValue(forKey: server.id)
+            case .missing:
+                if previousHashes[server.id] != nil || profileChanged {
+                    clearDashboardCache(for: server.id)
+                    if server.id == activeServerID {
+                        activeConnectionChanged = true
                     }
-                } else {
-                    verifiedConnectionHashByServer.removeValue(forKey: server.id)
                 }
-            } else if let oldProfile = previousProfilesByID[server.id],
-                      (oldProfile.normalizedBaseURL != server.normalizedBaseURL
-                          || oldProfile.authMethod != server.authMethod
-                          || oldProfile.username != server.username
-                          || oldProfile.allowInvalidTLS != server.allowInvalidTLS)
-            {
-                clearDashboardCache(for: server.id)
-                if server.id == activeServerID {
-                    activeConnectionChanged = true
+                verifiedConnectionHashByServer.removeValue(forKey: server.id)
+            case .transientError:
+                // Never clear RAM or disk cache on a transient Keychain error. Preserve verified
+                // state when the profile itself did not change; if profile fields changed, leave
+                // cache untouched on disk while avoiding reuse of an old-endpoint hash.
+                if profileChanged {
+                    verifiedConnectionHashByServer.removeValue(forKey: server.id)
+                    if server.id == activeServerID {
+                        hasToken = false
+                    }
+                } else if server.id == activeServerID, let oldHash = previousHashes[server.id] {
+                    verifiedConnectionHashByServer[server.id] = oldHash
+                    hasToken = true
                 }
             }
         }
@@ -848,6 +883,49 @@ final class AppState {
         return diskHit
     }
 
+    /// Reconciles an inactive non-demo server whose observed Keychain connection identity changed
+    /// (for example, while an inactive pinned dashboard was open and credentials rotated via iCloud).
+    /// Clears stale cached snapshots, bumps the server's connection revision so open views perform a
+    /// clean full reload without carrying over old variables, and records `observedHash`.
+    @discardableResult
+    func reconcileInactiveServerConnectionHash(for serverID: UUID, observedHash: String) -> Bool {
+        guard serverID != activeServerID,
+              let profile = servers.first(where: { $0.id == serverID }),
+              !profile.isDemo
+        else { return false }
+        let previousHash = verifiedConnectionHashByServer[serverID]
+        guard previousHash != observedHash else { return false }
+        invalidateInFlightCredentialChecks(for: serverID)
+        if previousHash != nil {
+            clearDashboardCache(for: serverID)
+        } else {
+            bumpConnectionRevision(for: serverID)
+        }
+        verifiedConnectionHashByServer[serverID] = observedHash
+        return true
+    }
+
+    private func knownDatasources(for serverID: UUID?) -> [DatasourceInfo] {
+        var result: [DatasourceInfo]
+        if let serverID {
+            if serverID == activeServerID, !datasources.isEmpty {
+                result = datasources
+            } else {
+                result = serverCatalogCache[serverID]?.datasources ?? []
+            }
+            if let profile = servers.first(where: { $0.id == serverID }),
+               let defaultLoki = profile.defaultLokiUID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !defaultLoki.isEmpty,
+               !result.contains(where: { $0.uid == defaultLoki })
+            {
+                result.append(DatasourceInfo(id: -1, uid: defaultLoki, name: "Loki", type: "loki", isDefault: nil))
+            }
+        } else {
+            result = datasources
+        }
+        return result
+    }
+
     func cacheDashboard(
         _ snapshot: CachedDashboardState,
         expectedRevision: Int? = nil,
@@ -865,7 +943,11 @@ final class AppState {
         stamped.connectionHash = connHash
         storeInMemoryDashboardCache(stamped, connectionHash: connHash)
         guard stamped.serverID != ServerProfile.demoServerID else { return }
-        cacheStore.enqueueSaveDashboard(stamped, connectionHash: connHash)
+        cacheStore.enqueueSaveDashboard(
+            stamped,
+            connectionHash: connHash,
+            knownDatasources: knownDatasources(for: targetServerID)
+        )
     }
 
     private func storeInMemoryDashboardCache(_ snapshot: CachedDashboardState, connectionHash: String) {

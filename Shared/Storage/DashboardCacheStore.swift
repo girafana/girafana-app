@@ -161,15 +161,111 @@ public struct CachedDashboardState: Codable, Sendable {
         return result
     }
 
-    private static func lokiBackedPanelIDs(in document: DashboardDocument) -> Set<Int> {
+    private static func isTemplateVariableRef(_ value: String?) -> Bool {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return false
+        }
+        return trimmed.contains("$")
+    }
+
+    private static func isMixedDatasourceRef(_ ref: DatasourceRef) -> Bool {
+        let type = ref.type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let uid = ref.uid?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return uid == "-- mixed --" || type == "datasource"
+    }
+
+    private static func isPotentiallyLokiDatasource(
+        _ ref: DatasourceRef,
+        knownTypesByUID: [String: String]
+    ) -> Bool {
+        if isMixedDatasourceRef(ref) {
+            return true
+        }
+        if isTemplateVariableRef(ref.uid) || isTemplateVariableRef(ref.type) {
+            return true
+        }
+        let trimmedType = ref.type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let trimmedUID = ref.uid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedType == "loki" {
+            return true
+        }
+        if trimmedType == "grafana" || trimmedUID.lowercased() == "-- grafana --" {
+            return false
+        }
+        if !trimmedUID.isEmpty {
+            if let resolvedType = knownTypesByUID[trimmedUID] {
+                return resolvedType.isEmpty || resolvedType == "loki"
+            }
+            // UID not found in the server's known datasources: keep only if the ref explicitly
+            // carries a concrete non-Loki type; uid-only or unknown references are treated as
+            // possibly Loki so sensitive log rows are never persisted in plaintext tables.
+            return trimmedType.isEmpty
+        }
+        return trimmedType.isEmpty
+    }
+
+    private static func lokiBackedPanelIDs(
+        in document: DashboardDocument,
+        knownDatasources: [DatasourceInfo]
+    ) -> Set<Int> {
+        var knownTypesByUID: [String: String] = [:]
+        knownTypesByUID.reserveCapacity(knownDatasources.count)
+        var defaultDatasourceType: String?
+        for ds in knownDatasources {
+            let uid = ds.uid.trimmingCharacters(in: .whitespacesAndNewlines)
+            let type = ds.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !uid.isEmpty {
+                knownTypesByUID[uid] = type
+            }
+            if ds.isDefault == true {
+                defaultDatasourceType = type
+            }
+        }
+
         var ids = Set<Int>()
         for panel in flattenAllPanels(document.panels) where panel.type != "row" {
-            if panel.type == "logs" || panel.datasource?.type?.lowercased() == "loki" {
+            if panel.type == "logs" {
                 ids.insert(panel.id)
                 continue
             }
-            if let targets = panel.targets,
-               targets.contains(where: { $0.datasource?.type?.lowercased() == "loki" })
+
+            let activeTargets = (panel.targets ?? []).filter { $0.hide != true }
+            if !activeTargets.isEmpty {
+                let panelIsMixed = panel.datasource.map(isMixedDatasourceRef) ?? false
+                var potentiallyLoki = false
+                for target in activeTargets {
+                    let effectiveRef: DatasourceRef?
+                    if panelIsMixed {
+                        // In a Mixed panel each target must carry its own concrete datasource.
+                        effectiveRef = target.datasource
+                    } else {
+                        effectiveRef = target.datasource ?? panel.datasource
+                    }
+                    if let ref = effectiveRef {
+                        if isPotentiallyLokiDatasource(ref, knownTypesByUID: knownTypesByUID) {
+                            potentiallyLoki = true
+                            break
+                        }
+                    } else if panelIsMixed {
+                        // Missing target datasource on a Mixed panel is unresolved.
+                        potentiallyLoki = true
+                        break
+                    } else {
+                        // Target and panel both omitted datasource: resolve against server default.
+                        guard let defaultType = defaultDatasourceType,
+                              !defaultType.isEmpty,
+                              defaultType != "loki"
+                        else {
+                            potentiallyLoki = true
+                            break
+                        }
+                    }
+                }
+                if potentiallyLoki {
+                    ids.insert(panel.id)
+                }
+            } else if let panelDS = panel.datasource,
+                      isPotentiallyLokiDatasource(panelDS, knownTypesByUID: knownTypesByUID)
             {
                 ids.insert(panel.id)
             }
@@ -177,15 +273,15 @@ public struct CachedDashboardState: Codable, Sendable {
         return ids
     }
 
-    /// Strips raw Loki payloads (both `.logs` render data AND any panel backed by a `"loki"`
-    /// datasource, such as Loki lines rendered in a `.table`) and redacts free-text textbox
-    /// variable values and defaults (`variableValues`, `document.templating.list[].current`, and
-    /// `document.templating.list[].query`) before persisting to disk. Marks `needsRevalidation = true`
-    /// whenever any log/Loki panel or textbox value/default was redacted so reopening the dashboard
-    /// fetches the live document and refreshes right away instead of running queries with an empty
-    /// redacted filter.
-    public func sanitizedForDiskPersistence() -> CachedDashboardState {
-        let lokiPanelIDs = Self.lokiBackedPanelIDs(in: document)
+    /// Strips raw Loki payloads (both `.logs` render data AND any panel backed by a `"loki"`,
+    /// uid-only Loki, Mixed-with-Loki, or unresolved/templated datasource such as `${ds}` or an
+    /// unknown UID) and redacts free-text textbox variable values and defaults (`variableValues`,
+    /// `document.templating.list[].current`, and `document.templating.list[].query`) before
+    /// persisting to disk. Marks `needsRevalidation = true` whenever any log/Loki/unresolved panel
+    /// or textbox value/default was redacted so reopening the dashboard fetches the live document
+    /// and refreshes right away instead of running queries with an empty redacted filter.
+    public func sanitizedForDiskPersistence(knownDatasources: [DatasourceInfo] = []) -> CachedDashboardState {
+        let lokiPanelIDs = Self.lokiBackedPanelIDs(in: document, knownDatasources: knownDatasources)
         var strippedLogs = false
         let filteredPanels = panelData.filter { panelID, value in
             if case .logs = value {
@@ -311,7 +407,7 @@ public final class DashboardCacheStore: Sendable {
     private enum Operation: Sendable {
         case saveCatalog(CachedServerCatalog, connectionHash: String, reply: CheckedContinuation<Bool, Never>?)
         case loadCatalog(serverID: UUID, connectionHash: String, reply: CheckedContinuation<CachedServerCatalog?, Never>)
-        case saveDashboard(CachedDashboardState, connectionHash: String, reply: CheckedContinuation<Bool, Never>?)
+        case saveDashboard(CachedDashboardState, connectionHash: String, knownDatasources: [DatasourceInfo], reply: CheckedContinuation<Bool, Never>?)
         case loadDashboard(uid: String, serverID: UUID?, connectionHash: String, reply: CheckedContinuation<CachedDashboardState?, Never>)
         case loadRecentDashboards(serverID: UUID, connectionHash: String, limit: Int, reply: CheckedContinuation<[CachedDashboardState], Never>)
         case clear(serverID: UUID?, reply: CheckedContinuation<Void, Never>?)
@@ -322,7 +418,7 @@ public final class DashboardCacheStore: Sendable {
             switch self {
             case .saveCatalog(let catalog, let hash, nil):
                 return .catalog(serverID: catalog.serverID, connectionHash: hash)
-            case .saveDashboard(let snapshot, let hash, nil):
+            case .saveDashboard(let snapshot, let hash, _, nil):
                 return .dashboard(serverID: snapshot.serverID, connectionHash: hash, uid: snapshot.dashboardUID)
             default:
                 return nil
@@ -331,7 +427,7 @@ public final class DashboardCacheStore: Sendable {
 
         var isBarrier: Bool {
             switch self {
-            case .saveCatalog(_, _, nil), .saveDashboard(_, _, nil):
+            case .saveCatalog(_, _, nil), .saveDashboard(_, _, _, nil):
                 return false
             default:
                 return true
@@ -501,8 +597,8 @@ public final class DashboardCacheStore: Sendable {
                     reply?.resume(returning: ok)
                 case .loadCatalog(let serverID, let hash, let reply):
                     reply.resume(returning: engine.loadCatalog(for: serverID, connectionHash: hash))
-                case .saveDashboard(let snapshot, let hash, let reply):
-                    let ok = engine.saveDashboard(snapshot, connectionHash: hash)
+                case .saveDashboard(let snapshot, let hash, let knownDatasources, let reply):
+                    let ok = engine.saveDashboard(snapshot, connectionHash: hash, knownDatasources: knownDatasources)
                     reply?.resume(returning: ok)
                 case .loadDashboard(let uid, let serverID, let hash, let reply):
                     reply.resume(returning: engine.loadDashboard(uid: uid, serverID: serverID, connectionHash: hash))
@@ -532,8 +628,12 @@ public final class DashboardCacheStore: Sendable {
         queue.enqueue(.saveCatalog(catalog, connectionHash: connectionHash, reply: nil))
     }
 
-    public func enqueueSaveDashboard(_ snapshot: CachedDashboardState, connectionHash: String = "default") {
-        queue.enqueue(.saveDashboard(snapshot, connectionHash: connectionHash, reply: nil))
+    public func enqueueSaveDashboard(
+        _ snapshot: CachedDashboardState,
+        connectionHash: String = "default",
+        knownDatasources: [DatasourceInfo] = []
+    ) {
+        queue.enqueue(.saveDashboard(snapshot, connectionHash: connectionHash, knownDatasources: knownDatasources, reply: nil))
     }
 
     public func enqueueClear(for serverID: UUID? = nil) {
@@ -560,9 +660,13 @@ public final class DashboardCacheStore: Sendable {
     }
 
     @discardableResult
-    public func saveDashboard(_ snapshot: CachedDashboardState, connectionHash: String = "default") async -> Bool {
+    public func saveDashboard(
+        _ snapshot: CachedDashboardState,
+        connectionHash: String = "default",
+        knownDatasources: [DatasourceInfo] = []
+    ) async -> Bool {
         await withCheckedContinuation { reply in
-            queue.enqueue(.saveDashboard(snapshot, connectionHash: connectionHash, reply: reply))
+            queue.enqueue(.saveDashboard(snapshot, connectionHash: connectionHash, knownDatasources: knownDatasources, reply: reply))
         }
     }
 
@@ -717,9 +821,23 @@ public final class DashboardCacheStore: Sendable {
             return snapshot
         }
 
-        func saveDashboard(_ snapshot: CachedDashboardState, connectionHash: String) -> Bool {
+        func saveDashboard(
+            _ snapshot: CachedDashboardState,
+            connectionHash: String,
+            knownDatasources: [DatasourceInfo]
+        ) -> Bool {
             guard let key = resolveEncryptionKey(), ensureDirectory() else { return false }
-            var sanitized = snapshot.sanitizedForDiskPersistence()
+            let resolvedDatasources: [DatasourceInfo]
+            if !knownDatasources.isEmpty {
+                resolvedDatasources = knownDatasources
+            } else if let sid = snapshot.serverID,
+                      let catalog = loadCatalog(for: sid, connectionHash: connectionHash)
+            {
+                resolvedDatasources = catalog.datasources
+            } else {
+                resolvedDatasources = []
+            }
+            var sanitized = snapshot.sanitizedForDiskPersistence(knownDatasources: resolvedDatasources)
             sanitized.connectionHash = connectionHash
             guard let plaintext = try? Self.makeEncoder().encode(sanitized),
                   let ciphertext = encrypt(plaintext, using: key)

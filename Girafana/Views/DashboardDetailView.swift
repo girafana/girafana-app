@@ -561,7 +561,10 @@ struct DashboardDetailView: View {
                                 .foregroundStyle(.secondary)
                             TextField(v.displayLabel, text: Binding(
                                 get: { currentVars[v.name] ?? "" },
-                                set: { refreshState.selectVariable(name: v.name, value: $0) }
+                                set: { newValue in
+                                    guard newValue != (refreshState.variableValues[v.name] ?? "") else { return }
+                                    refreshState.selectVariable(name: v.name, value: newValue)
+                                }
                             ))
                             .textFieldStyle(.plain)
                             .font(.caption)
@@ -833,6 +836,7 @@ struct DashboardDetailView: View {
                 pendingDocument: nil,
                 pendingVariables: nil,
                 pendingDocumentFetchedAt: nil,
+                pendingDocumentConnectionHash: nil,
                 expectedRevision: expectedRevision
             )
         }
@@ -874,18 +878,7 @@ struct DashboardDetailView: View {
         fetchedAt: Date
     ) {
         let doc = try await client.fetchDashboard(uid: targetUID)
-        var nextVars: [String: String] = [:]
-        for v in doc.templating?.list ?? [] {
-            if let kept = existingVars[v.name] {
-                nextVars[v.name] = kept
-            } else if v.type == "textbox" {
-                nextVars[v.name] = v.current?.value?.stringValue ?? ""
-            } else if v.includeAll == true {
-                nextVars[v.name] = v.allValue ?? ".+"
-            } else if let cur = v.current?.value?.stringValue {
-                nextVars[v.name] = cur
-            }
-        }
+        let nextVars = DashboardRefreshState.resolvedVariables(for: doc, preserving: existingVars)
         let lokiVars = (doc.templating?.list ?? []).compactMap { v -> (String, String)? in
             guard let label = v.lokiLabelName else { return nil }
             return (v.name, label)
@@ -969,7 +962,9 @@ struct DashboardDetailView: View {
                 }
                 resolved = fresh
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  refreshState.documentConnectionHash == nil || refreshState.documentConnectionHash == resolved.connectionHash
+            else { return }
             let finalOptions = await Self.fetchVariableOptions(
                 client: resolved.client,
                 lokiUID: lokiUID,
@@ -977,7 +972,8 @@ struct DashboardDetailView: View {
             )
             guard !Task.isCancelled,
                   refreshState.shouldAcceptVariableOptions(generation: optionsGen),
-                  currentConnectionRevision == expectedRevision
+                  currentConnectionRevision == expectedRevision,
+                  refreshState.documentConnectionHash == nil || refreshState.documentConnectionHash == resolved.connectionHash
             else { return }
             if let updatedSnapshot = refreshState.applyVariableOptionsResult(
                 for: targetDoc,
@@ -1111,20 +1107,45 @@ struct DashboardDetailView: View {
                   refreshState.loadGeneration == gen,
                   currentConnectionRevision == expectedRevision
             else { return }
-            if currentServerID == appState.activeServerID,
-               let verifiedHash = appState.resolvedConnectionHash(for: currentServerID),
+            if let verifiedHash = appState.resolvedConnectionHash(for: currentServerID),
                verifiedHash != clientHash
             {
-                Task { await appState.refreshActiveServerConnectionHashIfNeeded() }
+                if currentServerID == appState.activeServerID {
+                    Task { await appState.refreshActiveServerConnectionHashIfNeeded() }
+                } else if let currentServerID {
+                    appState.reconcileInactiveServerConnectionHash(for: currentServerID, observedHash: clientHash)
+                }
                 return
+            }
+            if let currentServerID,
+               currentServerID != appState.activeServerID,
+               appState.resolvedConnectionHash(for: currentServerID) == nil
+            {
+                appState.reconcileInactiveServerConnectionHash(for: currentServerID, observedHash: clientHash)
+                if currentConnectionRevision != expectedRevision {
+                    return
+                }
+            }
+
+            if refreshState.requiresFullReloadForIdentityMismatch(
+                clientConnectionHash: clientHash,
+                hasPendingDocument: needsDocumentFetch || refreshState.document == nil
+            ) {
+                refreshState.resetForColdLoad(savedTimeRange: savedTimeRange)
+                refreshState.beginLoading(hasVisibleCache: false)
+                needsDocumentFetch = true
+                preserveUserVariables = false
             }
 
             var pendingDoc: DashboardDocument?
             var pendingVars: [String: String]?
             var pendingDocFetchedAt: Date?
+            var pendingDocConnectionHash: String?
 
             if refreshState.document == nil || needsDocumentFetch {
-                let existingVars = preserveUserVariables ? refreshState.variableValues : [:]
+                let existingVars = refreshState.preservedVariablesForDocumentFetch(
+                    preserveAllWhenClean: preserveUserVariables
+                )
                 let fetched = try await Self.fetchDashboardPreparation(
                     client: client,
                     targetUID: targetUID,
@@ -1135,12 +1156,13 @@ struct DashboardDetailView: View {
                       currentConnectionRevision == expectedRevision
                 else { return }
 
-                if hasVisibleCache {
+                if refreshState.hasVisibleCache {
                     // Hold the refreshed document & variables until panel queries finish so
                     // on-screen state and cached snapshots never mix a new schema with old data.
                     pendingDoc = fetched.document
                     pendingVars = fetched.variables
                     pendingDocFetchedAt = fetched.fetchedAt
+                    pendingDocConnectionHash = clientHash
                 } else {
                     loadedDashboardUID = targetUID
                     loadedServerID = currentServerID
@@ -1149,6 +1171,7 @@ struct DashboardDetailView: View {
                         fetched.document,
                         variables: fetched.variables,
                         fetchedAt: fetched.fetchedAt,
+                        connectionHash: clientHash,
                         preserveMatchingOptions: preserveUserVariables
                     )
                 }
@@ -1184,6 +1207,7 @@ struct DashboardDetailView: View {
                 pendingDocument: pendingDoc,
                 pendingVariables: pendingVars,
                 pendingDocumentFetchedAt: pendingDocFetchedAt,
+                pendingDocumentConnectionHash: pendingDocConnectionHash,
                 expectedRevision: expectedRevision
             )
         } catch {
@@ -1207,12 +1231,14 @@ struct DashboardDetailView: View {
         pendingDocument: DashboardDocument?,
         pendingVariables: [String: String]?,
         pendingDocumentFetchedAt: Date?,
+        pendingDocumentConnectionHash: String?,
         expectedRevision: Int
     ) async {
         guard let request = refreshState.makeQueryRequest(
             pendingDocument: pendingDocument,
             pendingVariables: pendingVariables,
-            pendingDocumentFetchedAt: pendingDocumentFetchedAt
+            pendingDocumentFetchedAt: pendingDocumentFetchedAt,
+            pendingDocumentConnectionHash: pendingDocumentConnectionHash
         ) else {
             return
         }
@@ -1258,11 +1284,36 @@ struct DashboardDetailView: View {
                   refreshState.loadGeneration == generation,
                   currentConnectionRevision == expectedRevision
             else { return }
-            if effectiveServerID == appState.activeServerID,
-               let verifiedHash = appState.resolvedConnectionHash(for: effectiveServerID),
+            if let verifiedHash = appState.resolvedConnectionHash(for: effectiveServerID),
                verifiedHash != clientHash
             {
-                Task { await appState.refreshActiveServerConnectionHashIfNeeded() }
+                if effectiveServerID == appState.activeServerID {
+                    Task { await appState.refreshActiveServerConnectionHashIfNeeded() }
+                } else if let targetServerID = effectiveServerID {
+                    appState.reconcileInactiveServerConnectionHash(for: targetServerID, observedHash: clientHash)
+                }
+                return
+            }
+            if refreshState.requiresFullReloadForIdentityMismatch(
+                clientConnectionHash: clientHash,
+                hasPendingDocument: pendingDocument != nil
+            ) {
+                // Credentials/identity changed since the loaded document was fetched (for example,
+                // an inactive pinned dashboard whose Keychain token or headers rotated via iCloud).
+                // Never run panel queries with the old document or variables; do a clean full reload.
+                if effectiveServerID == appState.activeServerID {
+                    Task { await appState.refreshActiveServerConnectionHashIfNeeded() }
+                } else if let targetServerID = effectiveServerID {
+                    appState.reconcileInactiveServerConnectionHash(for: targetServerID, observedHash: clientHash)
+                }
+                if currentConnectionRevision == expectedRevision {
+                    let savedTimeRange = appState.dashboardLayout(
+                        for: summary.uid,
+                        serverID: effectiveServerID
+                    ).timeRange ?? refreshState.timeRange
+                    refreshState.resetForColdLoad(savedTimeRange: savedTimeRange)
+                    Task { await runLoad(forceRefetch: true) }
+                }
                 return
             }
 
@@ -1354,6 +1405,7 @@ struct DashboardQueryInputs: Equatable, Sendable {
 struct DashboardRefreshRequest: Equatable, Sendable {
     let inputs: DashboardQueryInputs
     let documentFetchedAt: Date?
+    let documentConnectionHash: String?
     let hadVisibleCache: Bool
 }
 
@@ -1367,11 +1419,17 @@ struct DashboardRefreshState {
     var displayedInputs: DashboardQueryInputs?
     var timeRange: TimeRangePreset = .h6
     var variableValues: [String: String] = [:]
+    /// Variable names explicitly edited by the user in this session (via textbox typing/clearing or
+    /// dropdown selection) so a revalidation full document fetch preserves those edits without
+    /// preserving untouched redacted cached values.
+    var userEditedVariableNames: Set<String> = []
     var dynamicVariableOptions: [String: [String]] = [:]
     var stagedVariableOptions: (document: DashboardDocument, options: [String: [String]])?
     var loadDurationMs: Int?
     var lastUpdatedAt: Date?
     var documentFetchedAt: Date?
+    /// Effective credential+endpoint hash under which `document` was fetched.
+    var documentConnectionHash: String?
     var committedSnapshot: CachedDashboardState?
     var isLoading = false
     var isRefreshingInBackground = false
@@ -1411,6 +1469,7 @@ struct DashboardRefreshState {
         self.loadDurationMs = initialSnapshot?.loadDurationMs
         self.lastUpdatedAt = initialSnapshot?.updatedAt
         self.documentFetchedAt = initialSnapshot?.documentFetchedAt
+        self.documentConnectionHash = initialSnapshot?.connectionHash
         self.committedSnapshot = initialSnapshot
     }
 
@@ -1429,6 +1488,58 @@ struct DashboardRefreshState {
         guard document != nil, isStateAligned else { return false }
         guard committedSnapshot?.needsRevalidation != true else { return false }
         return true
+    }
+
+    /// True when a panel-only query (without a freshly fetched pending document) would run under a
+    /// different connection identity than the loaded `document` was fetched under.
+    func requiresFullReloadForIdentityMismatch(
+        clientConnectionHash: String,
+        hasPendingDocument: Bool
+    ) -> Bool {
+        guard !hasPendingDocument else { return false }
+        guard let loadedHash = documentConnectionHash else { return true }
+        return loadedHash != clientConnectionHash
+    }
+
+    /// Returns the variables to preserve across a full document fetch:
+    /// - While a disk-redacted snapshot (`needsRevalidation == true`) is showing, keeps ONLY the
+    ///   variables the user explicitly changed during this session (`userEditedVariableNames`),
+    ///   never keeping untouched redacted cached values.
+    /// - Otherwise, keeps all current `variableValues` when `preserveAllWhenClean` is `true`.
+    func preservedVariablesForDocumentFetch(preserveAllWhenClean: Bool) -> [String: String] {
+        if committedSnapshot?.needsRevalidation == true {
+            guard !userEditedVariableNames.isEmpty else { return [:] }
+            var kept: [String: String] = [:]
+            for name in userEditedVariableNames {
+                if let value = variableValues[name] {
+                    kept[name] = value
+                }
+            }
+            return kept
+        }
+        guard preserveAllWhenClean else { return [:] }
+        return variableValues
+    }
+
+    /// Computes initial variable values for a freshly fetched `DashboardDocument`, keeping any
+    /// `existingVars` entries while filling unpreserved variables from the live document defaults.
+    static func resolvedVariables(
+        for document: DashboardDocument,
+        preserving existingVars: [String: String]
+    ) -> [String: String] {
+        var nextVars: [String: String] = [:]
+        for v in document.templating?.list ?? [] {
+            if let kept = existingVars[v.name] {
+                nextVars[v.name] = kept
+            } else if v.type == "textbox" {
+                nextVars[v.name] = v.current?.value?.stringValue ?? ""
+            } else if v.includeAll == true {
+                nextVars[v.name] = v.allValue ?? ".+"
+            } else if let cur = v.current?.value?.stringValue {
+                nextVars[v.name] = cur
+            }
+        }
+        return nextVars
     }
 
     /// Evaluates whether the currently displayed/cached snapshot is fresh enough to skip network
@@ -1514,11 +1625,13 @@ struct DashboardRefreshState {
             timeRange: cached.timeRange
         )
         variableValues = cached.variableValues
+        userEditedVariableNames.removeAll()
         dynamicVariableOptions = cached.dynamicVariableOptions
         stagedVariableOptions = nil
         loadDurationMs = cached.loadDurationMs
         lastUpdatedAt = cached.updatedAt
         documentFetchedAt = cached.documentFetchedAt
+        documentConnectionHash = cached.connectionHash
         committedSnapshot = cached
         variableOptionsLoaded = cached.variableOptionsLoaded
         timeRange = savedTimeRange
@@ -1531,11 +1644,13 @@ struct DashboardRefreshState {
         panelData = [:]
         displayedInputs = nil
         variableValues = [:]
+        userEditedVariableNames.removeAll()
         dynamicVariableOptions = [:]
         stagedVariableOptions = nil
         loadDurationMs = nil
         lastUpdatedAt = nil
         documentFetchedAt = nil
+        documentConnectionHash = nil
         committedSnapshot = nil
         variableOptionsLoaded = false
         timeRange = savedTimeRange
@@ -1547,6 +1662,7 @@ struct DashboardRefreshState {
         _ newDocument: DashboardDocument,
         variables: [String: String],
         fetchedAt: Date,
+        connectionHash: String? = nil,
         preserveMatchingOptions: Bool
     ) {
         let previousDoc = document
@@ -1554,6 +1670,7 @@ struct DashboardRefreshState {
             document = newDocument
         }
         documentFetchedAt = fetchedAt
+        documentConnectionHash = connectionHash
         if variableValues != variables {
             variableValues = variables
         }
@@ -1572,6 +1689,7 @@ struct DashboardRefreshState {
 
     mutating func selectVariable(name: String, value: String) {
         variableValues[name] = value
+        userEditedVariableNames.insert(name)
     }
 
     mutating func selectTimeRange(_ preset: TimeRangePreset) {
@@ -1581,7 +1699,8 @@ struct DashboardRefreshState {
     func makeQueryRequest(
         pendingDocument: DashboardDocument?,
         pendingVariables: [String: String]?,
-        pendingDocumentFetchedAt: Date?
+        pendingDocumentFetchedAt: Date?,
+        pendingDocumentConnectionHash: String? = nil
     ) -> DashboardRefreshRequest? {
         guard let requestDoc = pendingDocument ?? document else { return nil }
         let requestVars = pendingVariables ?? variableValues
@@ -1593,6 +1712,7 @@ struct DashboardRefreshState {
                 timeRange: requestTimeRange
             ),
             documentFetchedAt: pendingDocumentFetchedAt ?? documentFetchedAt,
+            documentConnectionHash: pendingDocumentConnectionHash ?? documentConnectionHash,
             hadVisibleCache: hasVisibleCache
         )
     }
@@ -1660,10 +1780,12 @@ struct DashboardRefreshState {
         }
         document = request.inputs.document
         variableValues = request.inputs.variables
+        userEditedVariableNames.removeAll()
         timeRange = request.inputs.timeRange
         panelData = [:]
         displayedInputs = request.inputs
         documentFetchedAt = request.documentFetchedAt ?? now
+        documentConnectionHash = request.documentConnectionHash
         lastUpdatedAt = now
         backgroundRefreshFailed = false
         errorMessage = nil
@@ -1679,6 +1801,7 @@ struct DashboardRefreshState {
             loadDurationMs: loadDurationMs,
             updatedAt: now,
             documentFetchedAt: documentFetchedAt ?? now,
+            connectionHash: documentConnectionHash,
             variableOptionsLoaded: variableOptionsLoaded
         )
         committedSnapshot = snapshot
@@ -1723,6 +1846,7 @@ struct DashboardRefreshState {
                             loadDurationMs: loadDurationMs,
                             updatedAt: previousUpdatedAt,
                             documentFetchedAt: documentFetchedAt ?? previousUpdatedAt,
+                            connectionHash: documentConnectionHash,
                             needsRevalidation: committedSnapshot?.needsRevalidation ?? false,
                             variableOptionsLoaded: variableOptionsLoaded
                         )
@@ -1760,12 +1884,14 @@ struct DashboardRefreshState {
                 if variableValues != request.inputs.variables {
                     variableValues = request.inputs.variables
                 }
+                userEditedVariableNames.removeAll()
                 if timeRange != request.inputs.timeRange {
                     timeRange = request.inputs.timeRange
                 }
                 if let fetchedAt = request.documentFetchedAt {
                     documentFetchedAt = fetchedAt
                 }
+                documentConnectionHash = request.documentConnectionHash
                 if panelData != outcome.merged {
                     panelData = outcome.merged
                 }
@@ -1786,6 +1912,7 @@ struct DashboardRefreshState {
                     loadDurationMs: durationMs,
                     updatedAt: now,
                     documentFetchedAt: documentFetchedAt ?? now,
+                    connectionHash: documentConnectionHash,
                     variableOptionsLoaded: variableOptionsLoaded
                 )
                 committedSnapshot = snapshot
@@ -1821,8 +1948,10 @@ struct DashboardRefreshState {
                 }
                 document = request.inputs.document
                 variableValues = request.inputs.variables
+                userEditedVariableNames.removeAll()
                 timeRange = request.inputs.timeRange
                 displayedInputs = request.inputs
+                documentConnectionHash = request.documentConnectionHash
                 lastUpdatedAt = now
                 backgroundRefreshFailed = (firstError != nil)
                 errorMessage = firstError
@@ -1838,6 +1967,7 @@ struct DashboardRefreshState {
                     loadDurationMs: durationMs,
                     updatedAt: now,
                     documentFetchedAt: documentFetchedAt ?? now,
+                    connectionHash: documentConnectionHash,
                     variableOptionsLoaded: variableOptionsLoaded
                 )
                 committedSnapshot = snapshot

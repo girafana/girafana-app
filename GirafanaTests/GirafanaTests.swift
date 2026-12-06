@@ -3306,6 +3306,445 @@ final class GirafanaTests: XCTestCase {
         let cardB = StatPanelCard(pinConfig: renamedPin, title: "CPU", data: .empty, metrics: metrics, isPinned: false, onTogglePin: {})
         XCTAssertNotEqual(cardA, cardB)
     }
+
+    func testLokiRedactionResolvesUIDOnlyMixedAndTemplateDatasources() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-lokiredact-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let serverID = UUID()
+        let knownDatasources = [
+            DatasourceInfo(id: 1, uid: "prom-uid", name: "Prometheus", type: "prometheus", isDefault: false),
+            DatasourceInfo(id: 2, uid: "loki-uid", name: "Loki", type: "loki", isDefault: false),
+        ]
+
+        func target(_ ds: DatasourceRef?, expr: String = "up") -> PanelTarget {
+            PanelTarget(refId: "A", datasource: ds, expr: expr, rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)
+        }
+
+        // 1: uid-only Loki panel -> strip
+        let uidOnlyLoki = GrafanaPanel(
+            id: 1, title: "UID Loki", description: nil, type: "table",
+            datasource: DatasourceRef(type: nil, uid: "loki-uid"),
+            targets: [target(nil, expr: "{app=\"api\"}")],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        // 2: uid-only Prometheus panel -> keep when knownDatasources resolves it
+        let uidOnlyProm = GrafanaPanel(
+            id: 2, title: "UID Prom", description: nil, type: "stat",
+            datasource: DatasourceRef(type: nil, uid: "prom-uid"),
+            targets: [target(nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        // 3: uid-only unknown UID -> strip as possibly Loki
+        let uidOnlyUnknown = GrafanaPanel(
+            id: 3, title: "UID Unknown", description: nil, type: "table",
+            datasource: DatasourceRef(type: nil, uid: "mystery-uid"),
+            targets: [target(nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        // 4: Mixed panel with Prom + uid-only Loki target -> strip
+        let mixedWithLoki = GrafanaPanel(
+            id: 4, title: "Mixed Loki", description: nil, type: "table",
+            datasource: DatasourceRef(type: "datasource", uid: "-- Mixed --"),
+            targets: [
+                target(DatasourceRef(type: nil, uid: "prom-uid")),
+                target(DatasourceRef(type: nil, uid: "loki-uid"), expr: "{job=\"app\"}"),
+            ],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        // 5: Mixed panel with uid-only Prom + explicit Postgres -> keep
+        let mixedNonLoki = GrafanaPanel(
+            id: 5, title: "Mixed Non-Loki", description: nil, type: "table",
+            datasource: DatasourceRef(type: "datasource", uid: "-- Mixed --"),
+            targets: [
+                target(DatasourceRef(type: nil, uid: "prom-uid")),
+                target(DatasourceRef(type: "postgres", uid: "pg-uid")),
+            ],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        // 6: Mixed panel with Prom + templated ${ds} target -> strip
+        let mixedWithTemplateDS = GrafanaPanel(
+            id: 6, title: "Mixed Template", description: nil, type: "table",
+            datasource: DatasourceRef(type: "datasource", uid: "-- Mixed --"),
+            targets: [
+                target(DatasourceRef(type: "prometheus", uid: "prom-uid")),
+                target(DatasourceRef(type: nil, uid: "${ds}")),
+            ],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        // 7: Panel with templated ${ds} datasource -> strip
+        let templateDSPanel = GrafanaPanel(
+            id: 7, title: "Template DS", description: nil, type: "table",
+            datasource: DatasourceRef(type: nil, uid: "${ds}"),
+            targets: [target(nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        // 8: Panel with explicit type but templated ${ds} UID -> strip
+        let typedTemplateDSPanel = GrafanaPanel(
+            id: 8, title: "Typed Template DS", description: nil, type: "table",
+            datasource: DatasourceRef(type: "prometheus", uid: "${ds}"),
+            targets: [target(nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        // 9: Prometheus panel with target-level uid-only Loki override -> strip
+        let targetOverrideLoki = GrafanaPanel(
+            id: 9, title: "Target Override Loki", description: nil, type: "table",
+            datasource: DatasourceRef(type: "prometheus", uid: "prom-uid"),
+            targets: [target(DatasourceRef(type: nil, uid: "loki-uid"), expr: "{env=\"prod\"}")],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+
+        let doc = DashboardDocument(
+            uid: "redact-ds",
+            title: "DS Redaction",
+            tags: nil,
+            panels: [
+                uidOnlyLoki, uidOnlyProm, uidOnlyUnknown,
+                mixedWithLoki, mixedNonLoki, mixedWithTemplateDS,
+                templateDSPanel, typedTemplateDSPanel, targetOverrideLoki,
+            ],
+            templating: nil
+        )
+        let tableVal: PanelRenderData = .table(columns: ["Line"], rows: [["sensitive-row"]])
+        let statVal: PanelRenderData = .stat([StatItem(id: "1", label: "Up", formattedValue: "1", rawValue: 1, color: .green)])
+        let snapshot = CachedDashboardState(
+            serverID: serverID,
+            dashboardUID: "redact-ds",
+            document: doc,
+            panelData: [
+                1: tableVal, 2: statVal, 3: tableVal,
+                4: tableVal, 5: tableVal, 6: tableVal,
+                7: tableVal, 8: tableVal, 9: tableVal,
+            ],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 12,
+            updatedAt: Date()
+        )
+
+        let sanitized = snapshot.sanitizedForDiskPersistence(knownDatasources: knownDatasources)
+        XCTAssertTrue(sanitized.needsRevalidation)
+        XCTAssertNil(sanitized.panelData[1])
+        XCTAssertEqual(sanitized.panelData[2], statVal)
+        XCTAssertNil(sanitized.panelData[3])
+        XCTAssertNil(sanitized.panelData[4])
+        XCTAssertEqual(sanitized.panelData[5], tableVal)
+        XCTAssertNil(sanitized.panelData[6])
+        XCTAssertNil(sanitized.panelData[7])
+        XCTAssertNil(sanitized.panelData[8])
+        XCTAssertNil(sanitized.panelData[9])
+
+        // Without knownDatasources, even uid-only prom-uid is unresolved and must be stripped.
+        let sanitizedUnknown = snapshot.sanitizedForDiskPersistence(knownDatasources: [])
+        XCTAssertTrue(sanitizedUnknown.needsRevalidation)
+        XCTAssertNil(sanitizedUnknown.panelData[2])
+        XCTAssertNil(sanitizedUnknown.panelData[5])
+
+        // Disk store resolves uid-only references from the server's saved catalog automatically.
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        await diskStore.saveCatalog(
+            CachedServerCatalog(
+                serverID: serverID,
+                dashboards: [],
+                datasources: knownDatasources,
+                updatedAt: Date(),
+                connectionHash: "h-ds"
+            ),
+            connectionHash: "h-ds"
+        )
+        let saved = await diskStore.saveDashboard(snapshot, connectionHash: "h-ds")
+        XCTAssertTrue(saved)
+        let loadedRaw = await diskStore.loadDashboard(uid: "redact-ds", serverID: serverID, connectionHash: "h-ds")
+        let loaded = try XCTUnwrap(loadedRaw)
+        XCTAssertTrue(loaded.needsRevalidation)
+        XCTAssertNil(loaded.panelData[1])
+        XCTAssertEqual(loaded.panelData[2], statVal)
+        XCTAssertNil(loaded.panelData[3])
+        XCTAssertNil(loaded.panelData[4])
+        XCTAssertEqual(loaded.panelData[5], tableVal)
+        XCTAssertNil(loaded.panelData[6])
+        XCTAssertNil(loaded.panelData[7])
+        XCTAssertNil(loaded.panelData[8])
+        XCTAssertNil(loaded.panelData[9])
+    }
+
+    @MainActor
+    func testInactivePinnedDashboardIdentityMismatchForcesFullReload() async throws {
+        let suiteName = "app.girafana.tests.inactivepin.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-inactivepin-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let serverA = ServerProfile(name: "Active", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        let serverB = ServerProfile(name: "PinnedInactive", baseURL: "https://b.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(serverA, token: "glsa_a", makeActive: true)
+        credStore.upsertServer(serverB, token: "glsa_b_old", makeActive: false)
+
+        let hashOld = ServerProfile.effectiveConnectionHash(profile: serverB, token: "glsa_b_old", customHeaders: [])
+        let doc = DashboardDocument(uid: "pin-dash", title: "Pinned", tags: nil, panels: nil, templating: nil)
+        let oldSnap = CachedDashboardState(
+            serverID: serverB.id,
+            dashboardUID: "pin-dash",
+            document: doc,
+            panelData: [1: .empty],
+            variableValues: ["env": "old-tenant"],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date(),
+            connectionHash: hashOld
+        )
+        await diskStore.saveDashboard(oldSnap, connectionHash: hashOld)
+
+        let state = AppState(store: credStore, cacheStore: diskStore)
+        let loadedRaw = await state.loadCachedDashboard(for: "pin-dash", serverID: serverB.id)
+        let loaded = try XCTUnwrap(loadedRaw)
+        XCTAssertEqual(loaded.connectionHash, hashOld)
+        let revBefore = state.connectionRevision(for: serverB.id)
+
+        // State machine tracks the identity under which the document was loaded.
+        let refreshState = DashboardRefreshState(initialSnapshot: loaded)
+        XCTAssertFalse(refreshState.requiresFullReloadForIdentityMismatch(clientConnectionHash: hashOld, hasPendingDocument: false))
+
+        // Keychain rotates credentials for the inactive pinned server without switching activeServerID.
+        credStore.saveToken("glsa_b_new", for: serverB.id)
+        let rotatedClient = try await state.makeClientWithHashAsync(for: serverB.id)
+        XCTAssertNotEqual(rotatedClient.connectionHash, hashOld)
+
+        // Panel-only query under rotated client hash MUST be rejected in favor of a full reload.
+        XCTAssertTrue(refreshState.requiresFullReloadForIdentityMismatch(clientConnectionHash: rotatedClient.connectionHash, hasPendingDocument: false))
+        // Once a full reload fetches a pending document, querying with it is allowed.
+        XCTAssertFalse(refreshState.requiresFullReloadForIdentityMismatch(clientConnectionHash: rotatedClient.connectionHash, hasPendingDocument: true))
+
+        // Reconciling the inactive server clears stale caches, bumps revision, and installs the new hash.
+        let reconciled = state.reconcileInactiveServerConnectionHash(for: serverB.id, observedHash: rotatedClient.connectionHash)
+        XCTAssertTrue(reconciled)
+        XCTAssertGreaterThan(state.connectionRevision(for: serverB.id), revBefore)
+        XCTAssertEqual(state.resolvedConnectionHash(for: serverB.id), rotatedClient.connectionHash)
+        await diskStore.drain()
+        let oldOnDisk = await diskStore.loadDashboard(uid: "pin-dash", serverID: serverB.id, connectionHash: hashOld)
+        XCTAssertNil(oldOnDisk)
+    }
+
+    @MainActor
+    func testICloudSyncTransientKeychainErrorPreservesCacheWhileMissingClears() async throws {
+        let suiteName = "app.girafana.tests.icloudtransient.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-icloudtransient-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let serverA = ServerProfile(name: "Active", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        let serverB = ServerProfile(name: "Inactive", baseURL: "https://b.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(serverA, token: "glsa_a", makeActive: true)
+        credStore.upsertServer(serverB, token: "glsa_b", makeActive: false)
+
+        final class SyncVerifierMode: @unchecked Sendable {
+            enum Mode { case normal, transientError, missing }
+            private let lock = NSLock()
+            private var mode: Mode = .normal
+            func set(_ newMode: Mode) { lock.withLock { mode = newMode } }
+            func get() -> Mode { lock.withLock { mode } }
+        }
+        let modeBox = SyncVerifierMode()
+        let state = AppState(
+            store: credStore,
+            cacheStore: diskStore,
+            syncCredentialVerifier: { profile, store in
+                switch modeBox.get() {
+                case .normal:
+                    return AppState.defaultSyncCredentialVerifier(for: profile, store: store)
+                case .transientError:
+                    return .transientError
+                case .missing:
+                    return .missing
+                }
+            }
+        )
+
+        let hashA = try XCTUnwrap(state.resolvedConnectionHash(for: serverA.id))
+        let hashB = ServerProfile.effectiveConnectionHash(profile: serverB, token: "glsa_b", customHeaders: [])
+        let snapA = CachedDashboardState(
+            serverID: serverA.id,
+            dashboardUID: "dash-a",
+            document: DashboardDocument(uid: "dash-a", title: "Dash A", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date()
+        )
+        let snapB = CachedDashboardState(
+            serverID: serverB.id,
+            dashboardUID: "dash-b",
+            document: DashboardDocument(uid: "dash-b", title: "Dash B", tags: nil, panels: nil, templating: nil),
+            panelData: [1: .empty],
+            variableValues: [:],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 10,
+            updatedAt: Date(),
+            connectionHash: hashB
+        )
+        state.cacheDashboard(snapA)
+        await diskStore.saveDashboard(snapB, connectionHash: hashB)
+        await diskStore.drain()
+        // Also verify inactive server B once so previousHashes[serverB.id] is populated.
+        _ = await state.loadCachedDashboard(for: "dash-b", serverID: serverB.id)
+
+        // Simulate iCloud sync reconciliation while Keychain returns a transient error (e.g. locked device).
+        modeBox.set(.transientError)
+        state.applyICloudSyncResult(previousActiveID: serverA.id)
+        await diskStore.drain()
+
+        XCTAssertTrue(state.hasToken)
+        XCTAssertEqual(state.resolvedConnectionHash(for: serverA.id), hashA)
+        XCTAssertNotNil(state.cachedDashboard(for: "dash-a", serverID: serverA.id))
+        let diskAStillPresent = await diskStore.loadDashboard(uid: "dash-a", serverID: serverA.id, connectionHash: hashA)
+        let diskBStillPresent = await diskStore.loadDashboard(uid: "dash-b", serverID: serverB.id, connectionHash: hashB)
+        XCTAssertEqual(diskAStillPresent?.document.title, "Dash A")
+        XCTAssertEqual(diskBStillPresent?.document.title, "Dash B")
+
+        // When Keychain explicitly reports missing credentials, reconciliation DOES clear caches.
+        modeBox.set(.missing)
+        state.applyICloudSyncResult(previousActiveID: serverA.id)
+        await diskStore.drain()
+
+        XCTAssertFalse(state.hasToken)
+        XCTAssertNil(state.resolvedConnectionHash(for: serverA.id))
+        XCTAssertNil(state.cachedDashboard(for: "dash-a", serverID: serverA.id))
+        let diskACleared = await diskStore.loadDashboard(uid: "dash-a", serverID: serverA.id, connectionHash: hashA)
+        let diskBCleared = await diskStore.loadDashboard(uid: "dash-b", serverID: serverB.id, connectionHash: hashB)
+        XCTAssertNil(diskACleared)
+        XCTAssertNil(diskBCleared)
+    }
+
+    func testRevalidationPreservesUserEditedVariablesWithoutKeepingRedactedDefaults() throws {
+        let promDS = DatasourceRef(type: "prometheus", uid: "prom")
+        let panel = GrafanaPanel(
+            id: 1, title: "CPU", description: nil, type: "stat", datasource: promDS,
+            targets: [PanelTarget(refId: "A", datasource: nil, expr: "up", rawSql: nil, rawQuery: nil, format: nil, legendFormat: nil, instant: true, range: nil, hide: nil)],
+            fieldConfig: nil, options: nil, gridPos: nil, panels: nil
+        )
+        let liveDoc = DashboardDocument(
+            uid: "reval-vars",
+            title: "Reval Vars",
+            tags: nil,
+            panels: [panel],
+            templating: TemplatingSection(list: [
+                TemplateVariable(
+                    name: "search",
+                    label: "Search",
+                    type: "textbox",
+                    query: .string("level=error"),
+                    includeAll: nil,
+                    allValue: nil,
+                    current: VariableCurrent(text: .string("level=error"), value: .string("level=error"))
+                ),
+                TemplateVariable(
+                    name: "other_search",
+                    label: "Other Search",
+                    type: "textbox",
+                    query: .string("service=api"),
+                    includeAll: nil,
+                    allValue: nil,
+                    current: VariableCurrent(text: .string("service=api"), value: .string("service=api"))
+                ),
+                TemplateVariable(
+                    name: "env",
+                    label: "Env",
+                    type: "custom",
+                    query: .string("prod,staging"),
+                    includeAll: false,
+                    allValue: nil,
+                    current: VariableCurrent(text: .string("prod"), value: .string("prod"))
+                ),
+                TemplateVariable(
+                    name: "region",
+                    label: "Region",
+                    type: "custom",
+                    query: .string("us-east,eu-west"),
+                    includeAll: false,
+                    allValue: nil,
+                    current: VariableCurrent(text: .string("us-east"), value: .string("us-east"))
+                ),
+            ])
+        )
+        let serverID = UUID()
+        let okData: PanelRenderData = .stat([StatItem(id: "1", label: "CPU", formattedValue: "10%", rawValue: 10, color: .green)])
+
+        let rawSnapshot = CachedDashboardState(
+            serverID: serverID,
+            dashboardUID: "reval-vars",
+            document: liveDoc,
+            panelData: [1: okData],
+            variableValues: ["search": "old-secret", "other_search": "old-other", "env": "prod", "region": "eu-west"],
+            dynamicVariableOptions: [:],
+            timeRange: .h6,
+            loadDurationMs: 15,
+            updatedAt: Date(),
+            connectionHash: "h1"
+        )
+        let redacted = rawSnapshot.sanitizedForDiskPersistence()
+        XCTAssertTrue(redacted.needsRevalidation)
+        XCTAssertEqual(redacted.variableValues["search"], "")
+        XCTAssertEqual(redacted.variableValues["other_search"], "")
+
+        // Rehydrate redacted snapshot: before any user edits, nothing is preserved (no redacted "" kept).
+        var state = DashboardRefreshState(initialSnapshot: redacted)
+        XCTAssertFalse(state.canRunPanelOnlyQuery(isStateAligned: true))
+        XCTAssertEqual(state.preservedVariablesForDocumentFetch(preserveAllWhenClean: false), [:])
+        let defaultVars = DashboardRefreshState.resolvedVariables(for: liveDoc, preserving: state.preservedVariablesForDocumentFetch(preserveAllWhenClean: false))
+        XCTAssertEqual(defaultVars["search"], "level=error")
+        XCTAssertEqual(defaultVars["other_search"], "service=api")
+        XCTAssertEqual(defaultVars["env"], "prod")
+        XCTAssertEqual(defaultVars["region"], "us-east")
+
+        // User submits a new textbox value for `search` and picks `staging` for `env` while the
+        // redacted snapshot is still showing. Untouched `other_search` stays redacted and must NOT be kept.
+        state.selectVariable(name: "search", value: "panic")
+        state.selectVariable(name: "env", value: "staging")
+        XCTAssertFalse(state.canRunPanelOnlyQuery(isStateAligned: true))
+
+        let preserved = state.preservedVariablesForDocumentFetch(preserveAllWhenClean: false)
+        XCTAssertEqual(preserved, ["search": "panic", "env": "staging"])
+
+        let resolvedDuringReval = DashboardRefreshState.resolvedVariables(for: liveDoc, preserving: preserved)
+        XCTAssertEqual(resolvedDuringReval["search"], "panic")
+        XCTAssertEqual(resolvedDuringReval["env"], "staging")
+        XCTAssertEqual(resolvedDuringReval["other_search"], "service=api")
+        XCTAssertEqual(resolvedDuringReval["region"], "us-east")
+
+        // Commit the live full-reload result and verify needsRevalidation clears while edits persist.
+        let req = try XCTUnwrap(state.makeQueryRequest(
+            pendingDocument: liveDoc,
+            pendingVariables: resolvedDuringReval,
+            pendingDocumentFetchedAt: Date(),
+            pendingDocumentConnectionHash: "h1"
+        ))
+        let committed = try XCTUnwrap(state.applyQueryResults(
+            [1: okData],
+            for: req,
+            panels: [panel],
+            serverID: serverID,
+            dashboardUID: "reval-vars",
+            durationMs: 14
+        ))
+        XCTAssertFalse(committed.needsRevalidation)
+        XCTAssertEqual(committed.variableValues["search"], "panic")
+        XCTAssertEqual(committed.variableValues["env"], "staging")
+        XCTAssertEqual(committed.variableValues["other_search"], "service=api")
+        XCTAssertTrue(state.userEditedVariableNames.isEmpty)
+        XCTAssertTrue(state.canRunPanelOnlyQuery(isStateAligned: true))
+    }
 }
 
 #if os(iOS)
