@@ -3969,6 +3969,69 @@ final class GirafanaTests: XCTestCase {
         XCTAssertTrue(loaded.needsRevalidation)
     }
 
+    @MainActor
+    func testRapidServerSwitchesPersistLatestSelectionInOrder() async {
+        let suiteName = "app.girafana.tests.switchorder.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("girafana-switchorder-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let credStore = CredentialStore(service: suiteName, suiteName: suiteName, useKeychain: false)
+        let diskStore = DashboardCacheStore(directory: tempDir, maxDiskDashboards: 10)
+        let serverA = ServerProfile(name: "A", baseURL: "https://a.example.com", authMethod: .bearerToken)
+        let serverB = ServerProfile(name: "B", baseURL: "https://b.example.com", authMethod: .bearerToken)
+        let serverC = ServerProfile(name: "C", baseURL: "https://c.example.com", authMethod: .bearerToken)
+        let serverD = ServerProfile(name: "D", baseURL: "https://d.example.com", authMethod: .bearerToken)
+        credStore.upsertServer(serverA, token: "glsa_a", makeActive: true)
+        credStore.upsertServer(serverB, token: "glsa_b", makeActive: false)
+        credStore.upsertServer(serverC, token: "glsa_c", makeActive: false)
+        credStore.upsertServer(serverD, token: "glsa_d", makeActive: false)
+
+        final class WriteRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var written: [UUID] = []
+            func record(_ id: UUID) { lock.withLock { written.append(id) } }
+            func snapshot() -> [UUID] { lock.withLock { written } }
+        }
+        let recorder = WriteRecorder()
+        let firstWriteGate = AlertTestGate<Void>()
+        let finalWriteDone = expectation(description: "Final server selection persisted")
+
+        let state = AppState(
+            store: credStore,
+            cacheStore: diskStore,
+            activeServerWriter: { store, serverID in
+                if serverID == serverB.id {
+                    await firstWriteGate.pause()
+                }
+                recorder.record(serverID)
+                store.setActiveServer(id: serverID)
+                if serverID == serverD.id {
+                    finalWriteDone.fulfill()
+                }
+            }
+        )
+
+        // Start switch to B and pause its store write mid-flight.
+        let switchB = Task { await state.switchServer(to: serverB.id) }
+        await firstWriteGate.waitUntilPaused()
+
+        // Rapidly switch to C then D synchronously on MainActor while B's write is still paused.
+        state.selectServerAndTab(serverID: serverC.id, tab: .dashboards)
+        state.selectServerAndTab(serverID: serverD.id, tab: .dashboards)
+
+        // Release B's slow write and wait for the final selection (D) to persist.
+        firstWriteGate.resume(returning: ())
+        await switchB.value
+        await fulfillment(of: [finalWriteDone], timeout: 5)
+
+        XCTAssertEqual(state.activeServerID, serverD.id)
+        XCTAssertEqual(credStore.loadActiveServerID(), serverD.id)
+        // B completed first, superseded C was skipped, and D landed last.
+        XCTAssertEqual(recorder.snapshot(), [serverB.id, serverD.id])
+    }
+
     func testLokiVariableOptionsTimeoutAndLateUIDArrivalKeepRestartArmed() async throws {
         let promDS = DatasourceRef(type: "prometheus", uid: "prom")
         let panel = GrafanaPanel(
