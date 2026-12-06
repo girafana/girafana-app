@@ -176,7 +176,8 @@ public struct CachedDashboardState: Codable, Sendable {
 
     private static func isPotentiallyLokiDatasource(
         _ ref: DatasourceRef,
-        knownTypesByUID: [String: String]
+        knownTypesByUID: [String: String],
+        knownTypesByName: [String: String]
     ) -> Bool {
         if isMixedDatasourceRef(ref) {
             return true
@@ -196,9 +197,12 @@ public struct CachedDashboardState: Codable, Sendable {
             if let resolvedType = knownTypesByUID[trimmedUID] {
                 return resolvedType.isEmpty || resolvedType == "loki"
             }
-            // UID not found in the server's known datasources: keep only if the ref explicitly
-            // carries a concrete non-Loki type; uid-only or unknown references are treated as
-            // possibly Loki so sensitive log rows are never persisted in plaintext tables.
+            if let resolvedByName = knownTypesByName[trimmedUID.lowercased()] {
+                return resolvedByName.isEmpty || resolvedByName == "loki"
+            }
+            // UID/name not found in the server's known datasources: keep only if the ref explicitly
+            // carries a concrete non-Loki type; uid-only, name-only, or unknown references are
+            // treated as possibly Loki so sensitive log rows are never persisted in plaintext tables.
             return trimmedType.isEmpty
         }
         return trimmedType.isEmpty
@@ -210,12 +214,22 @@ public struct CachedDashboardState: Codable, Sendable {
     ) -> Set<Int> {
         var knownTypesByUID: [String: String] = [:]
         knownTypesByUID.reserveCapacity(knownDatasources.count)
+        var knownTypesByName: [String: String] = [:]
+        knownTypesByName.reserveCapacity(knownDatasources.count)
         var defaultDatasourceType: String?
         for ds in knownDatasources {
             let uid = ds.uid.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = ds.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let type = ds.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if !uid.isEmpty {
                 knownTypesByUID[uid] = type
+            }
+            if !name.isEmpty {
+                if let existing = knownTypesByName[name], existing != type {
+                    knownTypesByName[name] = ""
+                } else {
+                    knownTypesByName[name] = type
+                }
             }
             if ds.isDefault == true {
                 defaultDatasourceType = type
@@ -242,7 +256,7 @@ public struct CachedDashboardState: Codable, Sendable {
                         effectiveRef = target.datasource ?? panel.datasource
                     }
                     if let ref = effectiveRef {
-                        if isPotentiallyLokiDatasource(ref, knownTypesByUID: knownTypesByUID) {
+                        if isPotentiallyLokiDatasource(ref, knownTypesByUID: knownTypesByUID, knownTypesByName: knownTypesByName) {
                             potentiallyLoki = true
                             break
                         }
@@ -265,7 +279,7 @@ public struct CachedDashboardState: Codable, Sendable {
                     ids.insert(panel.id)
                 }
             } else if let panelDS = panel.datasource,
-                      isPotentiallyLokiDatasource(panelDS, knownTypesByUID: knownTypesByUID)
+                      isPotentiallyLokiDatasource(panelDS, knownTypesByUID: knownTypesByUID, knownTypesByName: knownTypesByName)
             {
                 ids.insert(panel.id)
             }

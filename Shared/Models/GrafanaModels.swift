@@ -413,6 +413,26 @@ public struct DatasourceRef: Codable, Hashable, Sendable {
         self.type = type
         self.uid = uid
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, uid
+    }
+
+    public init(from decoder: Decoder) throws {
+        // Older Grafana dashboards encode `datasource` as a plain string (a UID, name,
+        // `"-- Mixed --"`, or template variable like `"${ds}"`) rather than `{type, uid}`.
+        if let single = try? decoder.singleValueContainer(),
+           let raw = try? single.decode(String.self)
+        {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.type = nil
+            self.uid = trimmed.isEmpty ? nil : trimmed
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try container.decodeIfPresent(String.self, forKey: .type)
+        self.uid = try container.decodeIfPresent(String.self, forKey: .uid)
+    }
 }
 
 public struct GrafanaPanel: Codable, Equatable, Identifiable, Sendable {
