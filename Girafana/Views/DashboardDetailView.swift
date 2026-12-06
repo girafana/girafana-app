@@ -15,12 +15,9 @@ struct DashboardDetailView: View {
     @State private var loadedDashboardUID: String?
     @State private var loadedServerID: UUID?
     @State private var loadedConnectionRevision: Int?
-    @State private var isLoading = false
-    @State private var isRefreshingInBackground = false
     @State private var selectedLog: LogEntry?
     @State private var selectedTableRow: InspectedTableRow?
     @State private var containerWidth: CGFloat = 390
-    @State private var loadGeneration = 0
     @State private var activeQueryTask: Task<Void, Never>?
     /// The dashboard load (the first one, or pull to refresh), so a change made meanwhile can stop it.
     @State private var activeLoadTask: Task<Void, Never>?
@@ -337,7 +334,7 @@ struct DashboardDetailView: View {
                         .girafanaCard(tint: .red)
                 }
 
-                if (isLoading || !isStateAligned) && currentDoc == nil {
+                if (refreshState.isLoading || !isStateAligned) && currentDoc == nil {
                     GirafanaLoadingView("Loading dashboard…")
                         .frame(maxWidth: .infinity, minHeight: 220)
                 } else {
@@ -460,7 +457,7 @@ struct DashboardDetailView: View {
                 isEnabled: showsNavigationChrome,
                 summary: summary,
                 serverID: serverID,
-                isLoading: isLoading,
+                isLoading: refreshState.isLoading,
                 onRefresh: { triggerQueryAll() }
             )
         )
@@ -484,7 +481,7 @@ struct DashboardDetailView: View {
             // while a load is still running or when a connection change is already triggering a
             // full document reload via `.task(id: loadTaskID)`. If the dashboard document itself
             // is past its TTL, run a full reload so schema edits are picked up on wallboards too.
-            guard isActive, !isLoading, isStateAligned else { return }
+            guard isActive, !refreshState.isLoading, isStateAligned else { return }
             let docAge = (refreshState.documentFetchedAt ?? refreshState.lastUpdatedAt)
                 .map { Date().timeIntervalSince($0) } ?? .infinity
             if refreshState.document == nil || docAge >= Self.documentRefreshInterval {
@@ -505,8 +502,9 @@ struct DashboardDetailView: View {
     }
 
     private func cancelInFlightTasks() {
-        // Bump generation immediately so any already-scheduled MainActor batch callback is dropped.
-        loadGeneration += 1
+        // Bump generations and clear loading flags immediately so any already-scheduled MainActor
+        // callback is dropped and a retained pager page never stays stuck on "Updating".
+        refreshState.cancelAllInFlight()
         activeLoadTask?.cancel()
         activeLoadTask = nil
         activeQueryTask?.cancel()
@@ -537,7 +535,7 @@ struct DashboardDetailView: View {
             Spacer(minLength: 0)
             DashboardFreshnessBadge(
                 updatedAt: activeLastUpdatedAt,
-                isRefreshing: isStateAligned && isRefreshingInBackground,
+                isRefreshing: isStateAligned && refreshState.isRefreshingInBackground,
                 refreshFailed: isStateAligned && refreshState.backgroundRefreshFailed,
                 errorDetail: isStateAligned ? refreshState.errorMessage : nil,
                 loadDurationMs: activeLoadDurationMs,
@@ -820,12 +818,12 @@ struct DashboardDetailView: View {
             return
         }
         // A load still running (the first one, or pull to refresh) would query with the old
-        // settings; it stops, like an earlier query does.
+        // settings; it stops, like an earlier query does. Bumping ONLY `loadGeneration` keeps any
+        // pending document-level Loki variable-options lookup alive across time-range changes.
         activeLoadTask?.cancel()
         activeLoadTask = nil
         activeQueryTask?.cancel()
-        loadGeneration += 1
-        let gen = loadGeneration
+        let gen = refreshState.beginQueryGeneration()
         let expectedRevision = currentConnectionRevision
         activeQueryTask = Task {
             await queryAll(
@@ -918,11 +916,8 @@ struct DashboardDetailView: View {
     private func loadDashboard(forceRefetch: Bool) async {
         activeQueryTask?.cancel()
         activeQueryTask = nil
-        variableOptionsTask?.cancel()
-        variableOptionsTask = nil
 
-        loadGeneration += 1
-        let gen = loadGeneration
+        let gen = refreshState.beginQueryGeneration()
         let currentServerID = effectiveServerID
         let expectedRevision = currentConnectionRevision
         let targetUID = summary.uid
@@ -934,6 +929,9 @@ struct DashboardDetailView: View {
         var preserveUserVariables = false
 
         if switchingDashboard {
+            variableOptionsTask?.cancel()
+            variableOptionsTask = nil
+            _ = refreshState.beginVariableOptionsGeneration()
             selectedLog = nil
             selectedTableRow = nil
             let cached = appState.cachedDashboard(for: targetUID, serverID: currentServerID)
@@ -954,8 +952,7 @@ struct DashboardDetailView: View {
                    panelAge < Self.cacheFreshnessInterval,
                    docAge < Self.documentRefreshInterval
                 {
-                    isLoading = false
-                    isRefreshingInBackground = false
+                    refreshState.finishLoading(generation: gen)
                     return
                 }
                 if forceRefetch || docAge >= Self.documentRefreshInterval {
@@ -985,6 +982,7 @@ struct DashboardDetailView: View {
                       now.timeIntervalSince(updatedAt) < Self.cacheFreshnessInterval,
                       docAge < Self.documentRefreshInterval
             {
+                refreshState.finishLoading(generation: gen)
                 return
             } else if docAge >= Self.documentRefreshInterval {
                 needsDocumentFetch = true
@@ -996,22 +994,14 @@ struct DashboardDetailView: View {
         }
 
         let hasVisibleCache = refreshState.hasVisibleCache
-        isLoading = true
-        isRefreshingInBackground = hasVisibleCache
-        refreshState.backgroundRefreshFailed = false
-        if !hasVisibleCache {
-            refreshState.errorMessage = nil
-        }
+        refreshState.beginLoading(hasVisibleCache: hasVisibleCache)
         defer {
-            if loadGeneration == gen {
-                isLoading = false
-                isRefreshingInBackground = false
-            }
+            refreshState.finishLoading(generation: gen)
         }
         do {
             let client = try await appState.makeClientAsync(for: currentServerID)
             guard !Task.isCancelled,
-                  loadGeneration == gen,
+                  refreshState.loadGeneration == gen,
                   currentConnectionRevision == expectedRevision
             else { return }
 
@@ -1020,6 +1010,10 @@ struct DashboardDetailView: View {
             var pendingDocFetchedAt: Date?
 
             if refreshState.document == nil || needsDocumentFetch {
+                variableOptionsTask?.cancel()
+                variableOptionsTask = nil
+                let optionsGen = refreshState.beginVariableOptionsGeneration()
+
                 let existingVars = preserveUserVariables ? refreshState.variableValues : [:]
                 let fetched = try await Self.fetchDashboardPreparation(
                     client: client,
@@ -1027,7 +1021,7 @@ struct DashboardDetailView: View {
                     existingVars: existingVars
                 )
                 guard !Task.isCancelled,
-                      loadGeneration == gen,
+                      refreshState.loadGeneration == gen,
                       currentConnectionRevision == expectedRevision
                 else { return }
 
@@ -1049,8 +1043,8 @@ struct DashboardDetailView: View {
                     )
                 }
 
-                // Populate Loki label picker options concurrently off the main thread so a slow
-                // or unreachable Loki endpoint never blocks panel data or the UI thread.
+                // Populate Loki label picker options concurrently off the main thread under its
+                // own document-scoped generation so time-range/panel refreshes don't discard it.
                 let lokiUID = targetServer?.defaultLokiUID
                     ?? (currentServerID == appState.activeServerID ? appState.lokiDatasources.first?.uid : nil)
                 let targetDoc = fetched.document
@@ -1065,7 +1059,7 @@ struct DashboardDetailView: View {
                         guard !Task.isCancelled else { return }
                         await MainActor.run {
                             guard !Task.isCancelled,
-                                  loadGeneration == gen,
+                                  refreshState.shouldAcceptVariableOptions(generation: optionsGen),
                                   currentConnectionRevision == expectedRevision
                             else { return }
                             if let updatedSnapshot = refreshState.applyVariableOptionsResult(
@@ -1092,7 +1086,7 @@ struct DashboardDetailView: View {
                 }
             }
             guard !Task.isCancelled,
-                  loadGeneration == gen,
+                  refreshState.loadGeneration == gen,
                   currentConnectionRevision == expectedRevision
             else { return }
             await queryAll(
@@ -1105,7 +1099,7 @@ struct DashboardDetailView: View {
             )
         } catch {
             guard !Task.isCancelled,
-                  loadGeneration == gen,
+                  refreshState.loadGeneration == gen,
                   currentConnectionRevision == expectedRevision
             else { return }
             if refreshState.hasVisibleCache {
@@ -1136,7 +1130,7 @@ struct DashboardDetailView: View {
         let panels = Self.flattenPanels(request.inputs.document)
         guard !panels.isEmpty else {
             if !Task.isCancelled,
-               loadGeneration == generation,
+               refreshState.loadGeneration == generation,
                currentConnectionRevision == expectedRevision
             {
                 let snapshot = refreshState.applyEmptyPanelsRefresh(
@@ -1147,21 +1141,15 @@ struct DashboardDetailView: View {
                 if isStateAligned, currentConnectionRevision == expectedRevision {
                     appState.cacheDashboard(snapshot, expectedRevision: expectedRevision)
                 }
-                isLoading = false
-                isRefreshingInBackground = false
+                refreshState.finishLoading(generation: generation)
             }
             return
         }
 
         let hasVisibleCache = request.hadVisibleCache
-        isLoading = true
-        isRefreshingInBackground = hasVisibleCache
-        refreshState.backgroundRefreshFailed = false
+        refreshState.beginLoading(hasVisibleCache: hasVisibleCache)
         defer {
-            if loadGeneration == generation {
-                isLoading = false
-                isRefreshingInBackground = false
-            }
+            refreshState.finishLoading(generation: generation)
         }
         let started = Date()
         do {
@@ -1172,7 +1160,7 @@ struct DashboardDetailView: View {
                 client = try await appState.makeClientAsync(for: effectiveServerID)
             }
             guard !Task.isCancelled,
-                  loadGeneration == generation,
+                  refreshState.loadGeneration == generation,
                   currentConnectionRevision == expectedRevision
             else { return }
 
@@ -1192,7 +1180,7 @@ struct DashboardDetailView: View {
                 let coalescer = PanelBatchCoalescer { merged in
                     await MainActor.run {
                         guard !Task.isCancelled,
-                              loadGeneration == generation,
+                              refreshState.loadGeneration == generation,
                               currentConnectionRevision == expectedRevision
                         else { return }
                         var updated = refreshState.panelData
@@ -1221,7 +1209,7 @@ struct DashboardDetailView: View {
             }
 
             guard !Task.isCancelled,
-                  loadGeneration == generation,
+                  refreshState.loadGeneration == generation,
                   currentConnectionRevision == expectedRevision
             else { return }
 
@@ -1238,7 +1226,7 @@ struct DashboardDetailView: View {
             }
         } catch {
             guard !Task.isCancelled,
-                  loadGeneration == generation,
+                  refreshState.loadGeneration == generation,
                   currentConnectionRevision == expectedRevision
             else { return }
             if hasVisibleCache {
@@ -1279,6 +1267,12 @@ struct DashboardRefreshState {
     var lastUpdatedAt: Date?
     var documentFetchedAt: Date?
     var committedSnapshot: CachedDashboardState?
+    var isLoading = false
+    var isRefreshingInBackground = false
+    var loadGeneration = 0
+    /// Independent generation for document-level Loki variable-options lookups so panel/time-range
+    /// refreshes (`beginQueryGeneration`) never discard a pending dropdown-options fetch.
+    var variableOptionsGeneration = 0
     var backgroundRefreshFailed = false
     var errorMessage: String?
 
@@ -1305,6 +1299,42 @@ struct DashboardRefreshState {
 
     var hasVisibleCache: Bool {
         document != nil && !panelData.isEmpty && displayedInputs != nil
+    }
+
+    mutating func beginQueryGeneration() -> Int {
+        loadGeneration += 1
+        return loadGeneration
+    }
+
+    mutating func beginVariableOptionsGeneration() -> Int {
+        variableOptionsGeneration += 1
+        return variableOptionsGeneration
+    }
+
+    func shouldAcceptVariableOptions(generation: Int) -> Bool {
+        variableOptionsGeneration == generation
+    }
+
+    mutating func beginLoading(hasVisibleCache: Bool) {
+        isLoading = true
+        isRefreshingInBackground = hasVisibleCache
+        backgroundRefreshFailed = false
+        if !hasVisibleCache {
+            errorMessage = nil
+        }
+    }
+
+    mutating func finishLoading(generation: Int) {
+        guard loadGeneration == generation else { return }
+        isLoading = false
+        isRefreshingInBackground = false
+    }
+
+    mutating func cancelAllInFlight() {
+        loadGeneration += 1
+        variableOptionsGeneration += 1
+        isLoading = false
+        isRefreshingInBackground = false
     }
 
     mutating func applyCachedSnapshot(_ cached: CachedDashboardState, savedTimeRange: TimeRangePreset) {
@@ -1750,9 +1780,16 @@ actor PanelBatchCoalescer {
     private var flushTask: Task<Void, Never>?
     private var hasDeliveredInitial = false
     private var isCancelled = false
+    private let waitForFlush: @Sendable () async -> Void
     private let deliver: @Sendable ([Int: PanelRenderData]) async -> Void
 
-    init(deliver: @escaping @Sendable ([Int: PanelRenderData]) async -> Void) {
+    init(
+        waitForFlush: @escaping @Sendable () async -> Void = {
+            try? await Task.sleep(for: .milliseconds(90))
+        },
+        deliver: @escaping @Sendable ([Int: PanelRenderData]) async -> Void
+    ) {
+        self.waitForFlush = waitForFlush
         self.deliver = deliver
     }
 
@@ -1769,8 +1806,9 @@ actor PanelBatchCoalescer {
             return
         }
         guard flushTask == nil else { return }
+        let wait = waitForFlush
         flushTask = Task {
-            try? await Task.sleep(for: .milliseconds(90))
+            await wait()
             guard !Task.isCancelled else { return }
             await self.flush()
         }
