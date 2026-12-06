@@ -230,94 +230,97 @@ public final class CloudSyncEngine: @unchecked Sendable {
             var didChangeLocal = false
             var didPushCloud = false
 
-            // 1. Merge real server profiles (with tombstones)
-            let localRealServers = store.loadServers().filter { !$0.isDemo }
-            let localByKey = Dictionary(uniqueKeysWithValues: localRealServers.map { ($0.id.uuidString, $0) })
-
+            // 1. Merge real server profiles (with tombstones) atomically under the store's
+            //    registry lock so concurrent MainActor edits/deletes are never lost between
+            //    `loadServers()` and `applySyncedServers(...)`.
             let existingCloudServers: SyncedServersPayload = decodeCloud(forKey: serversCloudKey) ?? SyncedServersPayload()
-            var allServerKeys = Set(localByKey.keys)
-            allServerKeys.formUnion(existingCloudServers.records.keys)
-            allServerKeys.formUnion(meta.serverTombstones.keys)
-            allServerKeys.formUnion(existingCloudServers.tombstones.keys)
-
             var mergedRecords: [String: SyncedServerRecord] = [:]
             var mergedTombstones: [String: Date] = [:]
             var removedIDs: Set<UUID> = []
             var addedIDs: [UUID] = []
-
+            var orderedMergedServers: [ServerProfile] = []
             let cutoff = now.addingTimeInterval(-tombstoneRetentionSeconds)
 
-            for key in allServerKeys {
-                let localProfile = localByKey[key]
-                let cloudRecord = existingCloudServers.records[key]
+            store.withRegistryState {
+                let localRealServers = store.loadServers().filter { !$0.isDemo }
+                let localByKey = Dictionary(uniqueKeysWithValues: localRealServers.map { ($0.id.uuidString, $0) })
 
-                let localUpdatedAt: Date? = {
-                    guard localProfile != nil else { return nil }
-                    if let ts = meta.serverUpdatedAt[key] { return ts }
-                    // First-time local server with no timestamp yet: seed with `now` so it uploads cleanly
-                    return now
-                }()
+                var allServerKeys = Set(localByKey.keys)
+                allServerKeys.formUnion(existingCloudServers.records.keys)
+                allServerKeys.formUnion(meta.serverTombstones.keys)
+                allServerKeys.formUnion(existingCloudServers.tombstones.keys)
 
-                let latestDelete = maxDate(meta.serverTombstones[key], existingCloudServers.tombstones[key])
-                let latestUpdate = maxDate(localUpdatedAt, cloudRecord?.updatedAt)
+                for key in allServerKeys {
+                    let localProfile = localByKey[key]
+                    let cloudRecord = existingCloudServers.records[key]
 
-                if let del = latestDelete, latestUpdate == nil || del >= latestUpdate! {
-                    if del >= cutoff {
-                        mergedTombstones[key] = del
+                    let localUpdatedAt: Date? = {
+                        guard localProfile != nil else { return nil }
+                        if let ts = meta.serverUpdatedAt[key] { return ts }
+                        // First-time local server with no timestamp yet: seed with `now` so it uploads cleanly
+                        return now
+                    }()
+
+                    let latestDelete = maxDate(meta.serverTombstones[key], existingCloudServers.tombstones[key])
+                    let latestUpdate = maxDate(localUpdatedAt, cloudRecord?.updatedAt)
+
+                    if let del = latestDelete, latestUpdate == nil || del >= latestUpdate! {
+                        if del >= cutoff {
+                            mergedTombstones[key] = del
+                        }
+                        meta.serverUpdatedAt.removeValue(forKey: key)
+                        meta.favoritesUpdatedAt.removeValue(forKey: key)
+                        if let localProfile {
+                            removedIDs.insert(localProfile.id)
+                        }
+                        continue
                     }
-                    meta.serverUpdatedAt.removeValue(forKey: key)
-                    meta.favoritesUpdatedAt.removeValue(forKey: key)
-                    if let localProfile {
-                        removedIDs.insert(localProfile.id)
-                    }
-                    continue
-                }
 
-                // Server is alive: pick newer between local and cloud
-                if let cloudRecord, let localProfile, let localTS = localUpdatedAt {
-                    if cloudRecord.updatedAt > localTS {
+                    // Server is alive: pick newer between local and cloud
+                    if let cloudRecord, let localProfile, let localTS = localUpdatedAt {
+                        if cloudRecord.updatedAt > localTS {
+                            mergedRecords[key] = cloudRecord
+                            meta.serverUpdatedAt[key] = cloudRecord.updatedAt
+                            if cloudRecord.profile != localProfile {
+                                didChangeLocal = true
+                            }
+                        } else {
+                            mergedRecords[key] = SyncedServerRecord(profile: localProfile, updatedAt: localTS)
+                            meta.serverUpdatedAt[key] = localTS
+                        }
+                    } else if let cloudRecord {
                         mergedRecords[key] = cloudRecord
                         meta.serverUpdatedAt[key] = cloudRecord.updatedAt
-                        if cloudRecord.profile != localProfile {
-                            didChangeLocal = true
-                        }
-                    } else {
+                        addedIDs.append(cloudRecord.profile.id)
+                        didChangeLocal = true
+                    } else if let localProfile, let localTS = localUpdatedAt {
                         mergedRecords[key] = SyncedServerRecord(profile: localProfile, updatedAt: localTS)
                         meta.serverUpdatedAt[key] = localTS
                     }
-                } else if let cloudRecord {
-                    mergedRecords[key] = cloudRecord
-                    meta.serverUpdatedAt[key] = cloudRecord.updatedAt
-                    addedIDs.append(cloudRecord.profile.id)
+                }
+
+                meta.serverTombstones = mergedTombstones
+
+                // Preserve local ordering for existing servers, append newly synced servers sorted by name
+                var seenKeys: Set<String> = []
+                for local in localRealServers {
+                    let key = local.id.uuidString
+                    if let record = mergedRecords[key] {
+                        orderedMergedServers.append(record.profile)
+                        seenKeys.insert(key)
+                    }
+                }
+                let newlyAdded = mergedRecords
+                    .filter { !seenKeys.contains($0.key) }
+                    .values
+                    .map(\.profile)
+                    .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+                orderedMergedServers.append(contentsOf: newlyAdded)
+
+                if !removedIDs.isEmpty || orderedMergedServers != localRealServers {
                     didChangeLocal = true
-                } else if let localProfile, let localTS = localUpdatedAt {
-                    mergedRecords[key] = SyncedServerRecord(profile: localProfile, updatedAt: localTS)
-                    meta.serverUpdatedAt[key] = localTS
+                    store.applySyncedServers(orderedMergedServers, removedIDs: removedIDs)
                 }
-            }
-
-            meta.serverTombstones = mergedTombstones
-
-            // Preserve local ordering for existing servers, append newly synced servers sorted by name
-            var orderedMergedServers: [ServerProfile] = []
-            var seenKeys: Set<String> = []
-            for local in localRealServers {
-                let key = local.id.uuidString
-                if let record = mergedRecords[key] {
-                    orderedMergedServers.append(record.profile)
-                    seenKeys.insert(key)
-                }
-            }
-            let newlyAdded = mergedRecords
-                .filter { !seenKeys.contains($0.key) }
-                .values
-                .map(\.profile)
-                .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
-            orderedMergedServers.append(contentsOf: newlyAdded)
-
-            if !removedIDs.isEmpty || orderedMergedServers != localRealServers {
-                didChangeLocal = true
-                store.applySyncedServers(orderedMergedServers, removedIDs: removedIDs)
             }
 
             let nextCloudServers = SyncedServersPayload(records: mergedRecords, tombstones: mergedTombstones)
