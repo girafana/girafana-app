@@ -1524,22 +1524,25 @@ public struct DisplayMetrics: Equatable, Sendable {
         return max(130, base + densityDelta + scaleBoost) * Self.platformFactor
     }
 
+    /// The Comfortable density is the design tokens' card padding; Compact and Spacious step
+    /// one notch of the spacing scale either way.
     public var cardPadding: CGFloat {
-        let base: CGFloat = isWide ? 16 : 13
+        let base: CGFloat = isWide ? GirafanaSpacing.cardPadding : GirafanaSpacing.cardPaddingCompact
         let padding: CGFloat = switch prefs.density {
-        case .compact: max(10, base - 3)
+        case .compact: base - GirafanaSpacing.xxs
         case .comfortable: base
-        case .spacious: base + 5
+        case .spacious: base + GirafanaSpacing.xxs
         }
         return padding * Self.platformFactor
     }
 
+    /// The gap between panels: the tokens' card gap at Comfortable density.
     public var gridSpacing: CGFloat {
-        let base: CGFloat = isWide ? 14 : 10
+        let base: CGFloat = GirafanaSpacing.cardGap
         let spacing: CGFloat = switch prefs.density {
-        case .compact: max(8, base - 3)
+        case .compact: GirafanaSpacing.s
         case .comfortable: base
-        case .spacious: base + 5
+        case .spacious: GirafanaSpacing.l
         }
         return spacing * Self.platformFactor
     }
@@ -1549,7 +1552,7 @@ public struct DisplayMetrics: Equatable, Sendable {
         // The TV's safe area is the margin already, and what's above the panels lines up with it.
         0
         #else
-        (isWide ? 24 : 16) * Self.platformFactor
+        GirafanaSpacing.page(isWide: isWide)
         #endif
     }
 

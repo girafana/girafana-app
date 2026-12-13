@@ -280,7 +280,7 @@ public extension View {
     /// On Apple TV the remote moves focus, and a scroll view only scrolls to focused views, so
     /// each dashboard panel takes focus. Elsewhere this does nothing.
     @ViewBuilder
-    func girafanaTVPanelFocus(cornerRadius: CGFloat = 16) -> some View {
+    func girafanaTVPanelFocus(cornerRadius: CGFloat = GirafanaRadius.card) -> some View {
         #if os(tvOS)
         modifier(TVPanelFocusModifier(cornerRadius: cornerRadius))
         #else
