@@ -249,8 +249,10 @@ final class PushRelayManager {
 
     /// Gives a channel whose webhook the relay lost a new webhook URL, under the same name.
     func renewChannel(_ id: UUID) async throws {
-        let name = store.loadRelayWebhook(for: id)?.channelName ?? ""
-        try await serialized { try await self.performEnable(for: id, channelName: name) }
+        try await serialized {
+            let name = self.store.loadRelayWebhook(for: id)?.channelName ?? ""
+            try await self.performEnable(for: id, channelName: name)
+        }
         scheduleRefresh()
     }
 
@@ -334,7 +336,8 @@ final class PushRelayManager {
             hookID: created.hookId,
             sealKey: existing?.sealKey ?? RelayPushContent.makeKey(),
             ownRelay: existing?.ownRelay,
-            channelName: channelName ?? existing?.channelName
+            // Read again: a rename while the relay answered must win over the name passed in.
+            channelName: store.loadRelayWebhook(for: id)?.channelName ?? channelName ?? existing?.channelName
         )
         store.saveRelayWebhook(webhook, for: id)
         subscriptions[id] = created
