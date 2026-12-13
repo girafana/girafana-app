@@ -113,10 +113,18 @@ enum RelayPushContent {
             return .notRelay
         }
         let serverID = (userInfo["serverID"] as? String).flatMap(UUID.init(uuidString:))
-        if let serverID, content.subtitle.isEmpty,
-           let server = store.loadServers().first(where: { $0.id == serverID })
-        {
-            content.subtitle = server.displayName
+        if let serverID, content.subtitle.isEmpty {
+            if let server = store.loadServers().first(where: { $0.id == serverID }) {
+                content.subtitle = server.displayName
+            } else if let channel = store.loadRelayWebhook(for: serverID)?.channelName {
+                // A message channel's push carries the channel's id where a server's id would be.
+                content.subtitle = channel
+            }
+        }
+        if isMessage(userInfo) {
+            // A plain message to a channel names no alerts, so the background check has nothing
+            // to skip because of it.
+            return .plain
         }
 
         // When the push was sent, not when it arrived: a push that waited at Apple while the
@@ -140,6 +148,25 @@ enum RelayPushContent {
             store.recordRelayShownPush(RelayShownPush(serverID: serverID.uuidString, status: shown.status, names: shown.names, date: shown.sent))
         }
         return outcome
+    }
+
+    /// True for a plain message sent to a message channel, as opposed to an alert.
+    static func isMessage(_ userInfo: [AnyHashable: Any]) -> Bool {
+        (userInfo["girafana"] as? [String: Any])?["kind"] as? String == "message"
+    }
+
+    /// The web page a message asked to open when it's tapped: an http or https URL only.
+    static func clickURL(_ userInfo: [AnyHashable: Any]) -> URL? {
+        guard isMessage(userInfo),
+              let raw = (userInfo["girafana"] as? [String: Any])?["click"] as? String,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host?.isEmpty == false
+        else {
+            return nil
+        }
+        return url
     }
 
     /// The relay's send time (`girafana.t`, Unix seconds), when the push has one.

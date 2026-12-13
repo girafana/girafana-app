@@ -689,6 +689,9 @@ public final class CredentialStore: Sendable {
             deleteRelayWebhook(for: server.id, includeICloud: includeICloudSecrets)
             defaults.removeObject(forKey: favoritesKey(for: server.id))
         }
+        for channel in loadMessageChannels() {
+            deleteRelayWebhook(for: channel.id, includeICloud: includeICloudSecrets)
+        }
         defaults.removeObject(forKey: relayStateKey)
         deleteKeychainData(account: pinnedAccount, includeSynchronizable: false)
         defaults.removeObject(forKey: legacyFavoritesKey)
@@ -1031,6 +1034,48 @@ public final class CredentialStore: Sendable {
         let account = relayWebhookPrefix + serverID.uuidString
         deleteKeychainData(account: account, includeSynchronizable: includeICloud)
         defaults.removeObject(forKey: account)
+    }
+
+    /// The user's message channels, sorted by name. Each is a relay webhook record with a channel
+    /// name, so this lists those records: in the Keychain, and in the defaults copy that tests and
+    /// unsigned builds use.
+    public func loadMessageChannels() -> [MessageChannel] {
+        var accounts = Set(defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(relayWebhookPrefix) })
+        if useKeychain, keychainDataReader == nil {
+            var query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+                kSecReturnAttributes as String: true,
+                kSecMatchLimit as String: kSecMatchLimitAll,
+            ]
+            #if os(macOS)
+            query[kSecUseDataProtectionKeychain as String] = true
+            #endif
+            var result: AnyObject?
+            if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+               let items = result as? [[String: Any]]
+            {
+                for item in items {
+                    if let account = item[kSecAttrAccount as String] as? String, account.hasPrefix(relayWebhookPrefix) {
+                        accounts.insert(account)
+                    }
+                }
+            }
+        }
+        return accounts.compactMap { account -> MessageChannel? in
+            guard let id = UUID(uuidString: String(account.dropFirst(relayWebhookPrefix.count))),
+                  let webhook = loadRelayWebhook(for: id),
+                  webhook.channelName != nil
+            else {
+                return nil
+            }
+            return MessageChannel(id: id, webhook: webhook)
+        }
+        .sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id.uuidString < $1.id.uuidString : order == .orderedAscending
+        }
     }
 
     private var relayShownItemQuery: [String: Any] {
