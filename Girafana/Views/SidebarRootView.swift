@@ -212,14 +212,14 @@ struct SidebarRootView: View {
             Label("Dashboards", systemImage: "rectangle.grid.2x2")
                 .tag(Item.dashboards(server.id))
 
-            HStack(spacing: 8) {
+            HStack(spacing: GirafanaSpacing.s) {
                 Label("Alerts", systemImage: "bell.badge")
                 Spacer(minLength: 4)
                 if serverFiring > 0 {
                     Text("\(serverFiring)")
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, GirafanaSpacing.xs)
                         .frame(minWidth: 19, minHeight: 17)
                         .background(SemanticColor.red.swiftUIColor, in: Capsule())
                         .accessibilityHidden(true)
@@ -237,7 +237,7 @@ struct SidebarRootView: View {
                     .tag(Item.pinnedDashboard(pinned.id))
             }
         } header: {
-            HStack(spacing: 6) {
+            HStack(spacing: GirafanaSpacing.xs) {
                 ServerIdentityBadge(server: server, size: 16)
                 Text(server.displayName)
                     .lineLimit(2)

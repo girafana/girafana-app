@@ -15,7 +15,7 @@ struct TVAlertsView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 28) {
+            LazyVStack(alignment: .leading, spacing: GirafanaTVSpacing.cardGap) {
                 ForEach(appState.tvUnreachableAlertSources, id: \.server.id) { entry in
                     Label(
                         entry.sources.contains(AlertsSnapshot.needsSignInSource)
@@ -54,7 +54,7 @@ struct TVAlertsView: View {
                     }
                 }
             }
-            .padding(.vertical, 24)
+            .padding(.vertical, GirafanaTVSpacing.pageVertical)
         }
         .task {
             await appState.refreshAlerts(announceNew: false, force: false)
@@ -99,13 +99,13 @@ private struct TVAlertRow: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        HStack(alignment: .top, spacing: 28) {
-            RoundedRectangle(cornerRadius: 4)
+        HStack(alignment: .top, spacing: GirafanaTVSpacing.l) {
+            Capsule()
                 .fill(alert.severity.color.swiftUIColor)
                 .frame(width: 8)
 
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 18) {
+            VStack(alignment: .leading, spacing: GirafanaTVSpacing.sm) {
+                HStack(spacing: GirafanaTVSpacing.s) {
                     Text(alert.severity.label)
                         .font(.caption.weight(.bold))
                         .foregroundStyle(alert.severity.color.swiftUIColor)
@@ -119,7 +119,7 @@ private struct TVAlertRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
                 }
-                HStack(spacing: 14) {
+                HStack(spacing: GirafanaTVSpacing.s) {
                     if let serverName {
                         Text(serverName)
                     }
@@ -133,9 +133,9 @@ private struct TVAlertRow: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(28)
+        .padding(GirafanaTVSpacing.cardPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.girafanaCardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .girafanaCard()
         // Rows take focus so the remote can scroll a long list.
         .focusable()
         .focused($isFocused)

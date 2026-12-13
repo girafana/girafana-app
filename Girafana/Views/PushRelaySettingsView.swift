@@ -201,8 +201,7 @@ struct PushRelayServerView: View {
             }
         }
         .girafanaGroupedFormStyle()
-        .navigationTitle(server.displayName)
-        .girafanaInlineTitle()
+        .girafanaScreen(server.displayName)
         .task {
             syncFromManager()
             await relay.refresh()
@@ -361,7 +360,7 @@ struct PushRelayServerView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: GirafanaSpacing.xs) {
                 ForEach(steps + Self.grafanaPolicySteps, id: \.self) { Text($0) }
             }
             .font(.footnote)

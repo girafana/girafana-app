@@ -256,7 +256,7 @@ struct DashboardsView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: GirafanaSpacing.xxs) {
                 Image(systemName: appState.isRotating ? "repeat.circle.fill" : "play.rectangle")
                     .foregroundStyle(appState.isRotating ? Color.accentColor : .primary)
                 if appState.isRotating {
@@ -363,7 +363,7 @@ struct DashboardsView: View {
 
         Section(favs.isEmpty ? "Dashboards" : "All Dashboards") {
             if appState.isLoadingDashboards && appState.dashboards.isEmpty {
-                HStack(spacing: 10) {
+                HStack(spacing: GirafanaSpacing.m) {
                     GirafanaSpinner(size: 15, lineWidth: 2)
                     Text("Loading dashboards…")
                         .foregroundStyle(.secondary)
@@ -382,7 +382,7 @@ struct DashboardsView: View {
         let action: (title: String, run: () -> Void) = appState.realServerCount > 0
             ? ("Exit Demo", { Task { await appState.exitDemoMode() } })
             : ("Connect", { showingConnectServer = true })
-        let text = VStack(alignment: .leading, spacing: 2) {
+        let text = VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
             Text("Offline Demo Mode")
                 .font(.subheadline.weight(.semibold))
             Text(appState.realServerCount > 0 ? "Previewing sample data · Your servers are untouched" : "Sample data · Connect your server anytime")
@@ -399,16 +399,16 @@ struct DashboardsView: View {
         // text instead of squeezing it.
         return Group {
             if dynamicTypeSize.isAccessibilitySize || (demoRowWidth > 0 && demoRowWidth < 300) {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: GirafanaSpacing.m) {
                     statusTile(systemImage: "sparkles", tint: .teal)
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: GirafanaSpacing.s) {
                         text
                         button
                     }
                     Spacer(minLength: 0)
                 }
             } else {
-                HStack(spacing: 12) {
+                HStack(spacing: GirafanaSpacing.m) {
                     statusTile(systemImage: "sparkles", tint: .teal)
                     text
                     Spacer(minLength: 4)
@@ -417,7 +417,7 @@ struct DashboardsView: View {
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { demoRowWidth = $0 }
-        .padding(.vertical, 3)
+        .padding(.vertical, GirafanaSpacing.xxs)
     }
 
     private func statusTile(systemImage: String, tint: Color) -> some View {
@@ -430,10 +430,10 @@ struct DashboardsView: View {
         let isClear = firing == 0 && otherAlerts.isEmpty
         let tint: Color = isClear ? SemanticColor.green.swiftUIColor : SemanticColor.red.swiftUIColor
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: GirafanaSpacing.m) {
             statusTile(systemImage: isClear ? "checkmark.shield.fill" : "bell.badge.fill", tint: tint)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
                 if firing > 0 {
                     Text("\(firing) Active \(firing == 1 ? "Alert" : "Alerts")")
                         .font(.subheadline.weight(.semibold))
@@ -460,7 +460,7 @@ struct DashboardsView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, GirafanaSpacing.xxs)
     }
 
     @ViewBuilder
@@ -579,7 +579,7 @@ private struct DashboardRowContent: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: GirafanaSpacing.m) {
             ZStack {
                 RoundedRectangle.girafanaTile
                     .fill(
@@ -597,8 +597,8 @@ private struct DashboardRowContent: View {
                     )
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
+            VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
+                HStack(spacing: GirafanaSpacing.xs) {
                     Text(dash.title)
                         .font(.body.weight(.medium))
                         .lineLimit(isSplit || dynamicTypeSize.isAccessibilitySize ? 3 : 1)
@@ -622,13 +622,12 @@ private struct DashboardRowContent: View {
                     }
                 }
                 if let tags = dash.tags, !tags.isEmpty {
-                    GirafanaFlowLayout(spacing: 5, lineSpacing: 4) {
+                    GirafanaFlowLayout(spacing: GirafanaSpacing.xs, lineSpacing: GirafanaSpacing.xxs) {
                         ForEach(tags.prefix(3), id: \.self) { tag in
                             Text(tag)
                                 .font(.caption2.weight(.medium))
                                 .lineLimit(1)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
+                                .girafanaPillPadding(.small)
                                 .background(
                                     // On the selected row's accent fill a darker pill keeps the
                                     // white tag text readable; a lighter one drops it to 3:1.
@@ -647,7 +646,7 @@ private struct DashboardRowContent: View {
                 }
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, GirafanaSpacing.xxs)
     }
 }
 

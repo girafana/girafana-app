@@ -10,15 +10,15 @@ struct TVWelcomeView: View {
     @State private var isStartingDemo = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 90) {
+        HStack(alignment: .center, spacing: GirafanaTVSpacing.hero) {
             Image("GiraffeMascot")
                 .resizable()
                 .scaledToFill()
                 .frame(width: 360, height: 360)
-                .clipShape(RoundedRectangle(cornerRadius: 72, style: .continuous))
+                .clipShape(.girafanaIcon(size: 360))
                 .shadow(color: Color.accentColor.opacity(0.3), radius: 40, y: 16)
 
-            VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: GirafanaTVSpacing.l) {
                 Text("Girafana")
                     .font(.largeTitle.weight(.bold))
 
@@ -39,7 +39,7 @@ struct TVWelcomeView: View {
 
                 let waiting = appState.tvServersNeedingSignIn
                 if !waiting.isEmpty {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: GirafanaTVSpacing.m) {
                         ForEach(waiting) { server in
                             Button {
                                 if purchases.isPro {
@@ -48,7 +48,7 @@ struct TVWelcomeView: View {
                                     appState.presentPaywall(for: .appleTV)
                                 }
                             } label: {
-                                HStack(spacing: 18) {
+                                HStack(spacing: GirafanaTVSpacing.s) {
                                     Circle()
                                         .fill(server.color.swiftUIColor)
                                         .frame(width: 18, height: 18)
@@ -58,7 +58,7 @@ struct TVWelcomeView: View {
                         }
                     }
                 } else if appState.isLookingInICloud || appState.isSyncingICloud {
-                    HStack(spacing: 16) {
+                    HStack(spacing: GirafanaTVSpacing.s) {
                         GirafanaSpinner(size: 28)
                         Text("Checking iCloud…")
                             .font(.callout)
@@ -66,7 +66,7 @@ struct TVWelcomeView: View {
                     }
                 }
 
-                HStack(spacing: 32) {
+                HStack(spacing: GirafanaTVSpacing.l) {
                     Button {
                         // Your own servers on Apple TV are Pro; the demo is for everyone.
                         if purchases.isPro {
@@ -89,7 +89,7 @@ struct TVWelcomeView: View {
                     }
                     .disabled(isStartingDemo)
                 }
-                .padding(.top, 16)
+                .padding(.top, GirafanaTVSpacing.s)
             }
             .frame(maxWidth: 1000, alignment: .leading)
         }
@@ -302,7 +302,7 @@ struct TVServerFormView: View {
                 Button {
                     Task { await connect() }
                 } label: {
-                    HStack(spacing: 16) {
+                    HStack(spacing: GirafanaTVSpacing.s) {
                         if isConnecting {
                             GirafanaSpinner(size: 28)
                         }

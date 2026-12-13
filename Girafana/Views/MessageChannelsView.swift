@@ -152,8 +152,7 @@ struct MessageChannelView: View {
             }
         }
         .girafanaGroupedFormStyle()
-        .navigationTitle(channel?.name ?? Copy.sectionHeader)
-        .girafanaInlineTitle()
+        .girafanaScreen(channel?.name ?? Copy.sectionHeader)
         .task {
             name = channel?.name ?? ""
             await relay.refresh()

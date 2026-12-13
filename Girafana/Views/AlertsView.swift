@@ -114,8 +114,8 @@ struct AlertsView: View {
                             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                                 activeAlertsSection(alertGroups)
                             }
-                            .padding(.horizontal, GirafanaSpacing.page)
-                            .padding(.bottom, 16)
+                            .girafanaPageMargins()
+                            .padding(.bottom, GirafanaSpacing.l)
                         }
                         .frame(maxWidth: .infinity)
                         .refreshable {
@@ -128,8 +128,8 @@ struct AlertsView: View {
                             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                                 alertRulesSection(rules)
                             }
-                            .padding(.horizontal, GirafanaSpacing.page)
-                            .padding(.bottom, 16)
+                            .girafanaPageMargins()
+                            .padding(.bottom, GirafanaSpacing.l)
                         }
                         .frame(maxWidth: .infinity)
                         .refreshable {
@@ -143,7 +143,7 @@ struct AlertsView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                             statusHeroCard
-                                .padding(.top, 6)
+                                .padding(.top, GirafanaSpacing.xs)
 
                             banners
                                 .padding(.top, GirafanaSpacing.cardGap)
@@ -154,8 +154,8 @@ struct AlertsView: View {
 
                             alertRulesSection(rules)
                         }
-                        .padding(.horizontal, GirafanaSpacing.page)
-                        .padding(.bottom, 12)
+                        .girafanaPageMargins()
+                        .padding(.bottom, GirafanaSpacing.m)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .refreshable {
@@ -215,8 +215,8 @@ struct AlertsView: View {
             statusHeroCard
             banners
         }
-        .padding(.horizontal, GirafanaSpacing.page)
-        .padding(.vertical, 10)
+        .girafanaPageMargins()
+        .padding(.vertical, GirafanaSpacing.m)
         .background(Color.girafanaGroupedBackground, ignoresSafeAreaEdges: [])
         .overlay(alignment: .bottom) {
             Divider()
@@ -228,7 +228,7 @@ struct AlertsView: View {
         let showEnable = !appState.notificationPrefs.enabled || notificationStatus == .denied
         let hasOtherServers = !appState.otherServersWithAlerts.isEmpty
         if showEnable || hasOtherServers || notificationHint != nil {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: GirafanaSpacing.m) {
                 if hasOtherServers {
                     otherServersAlertsBanner
                 }
@@ -237,18 +237,18 @@ struct AlertsView: View {
                 }
                 if let notificationHint {
                     notificationHintRow(notificationHint)
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, GirafanaSpacing.xxs)
                 }
             }
         }
     }
 
     private func pinnedSectionHeader<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: GirafanaSpacing.s) {
             content()
         }
-        .padding(.top, 14)
-        .padding(.bottom, 10)
+        .padding(.top, GirafanaSpacing.l)
+        .padding(.bottom, GirafanaSpacing.m)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.girafanaGroupedBackground, ignoresSafeAreaEdges: [])
     }
@@ -270,7 +270,7 @@ struct AlertsView: View {
             } else {
                 ForEach(groups) { group in
                     alertGroupView(group)
-                        .padding(.bottom, 10)
+                        .padding(.bottom, GirafanaSpacing.m)
                 }
             }
         } header: {
@@ -296,7 +296,7 @@ struct AlertsView: View {
     }
 
     private var noActiveAlertsCard: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: GirafanaSpacing.s) {
             Image(systemName: "checkmark.shield.fill")
                 .font(.title2)
                 .foregroundStyle(SemanticColor.green.swiftUIColor)
@@ -308,10 +308,10 @@ struct AlertsView: View {
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
-        .padding(.horizontal, 16)
+        .padding(.vertical, GirafanaSpacing.xxxl)
+        .padding(.horizontal, GirafanaSpacing.l)
         .girafanaCard()
-        .padding(.bottom, 10)
+        .padding(.bottom, GirafanaSpacing.m)
     }
 
     private func noMatchesCard(_ message: String) -> some View {
@@ -319,9 +319,9 @@ struct AlertsView: View {
             .font(.subheadline)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.vertical, 28)
+            .padding(.vertical, GirafanaSpacing.xxxl)
             .girafanaCard()
-            .padding(.bottom, 10)
+            .padding(.bottom, GirafanaSpacing.m)
     }
 
     @ViewBuilder
@@ -352,7 +352,7 @@ struct AlertsView: View {
                         isExpanded: isExpanded,
                         hiddenLabelKeys: Set(keys)
                     )
-                    .padding(14)
+                    .padding(GirafanaSpacing.l)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -361,7 +361,7 @@ struct AlertsView: View {
                 if isExpanded {
                     ForEach(group.alerts) { alert in
                         Divider()
-                            .padding(.leading, 18)
+                            .padding(.leading, Self.instanceRowLeading)
                         Button {
                             inspectedAlert = alert
                         } label: {
@@ -375,12 +375,15 @@ struct AlertsView: View {
         }
     }
 
+    /// An alert's instances sit a little further in than the card's own content, under it.
+    private static let instanceRowLeading = GirafanaSpacing.cardPadding + GirafanaSpacing.xxs
+
     private func alertInstanceRow(_ alert: GrafanaActiveAlert, keys: [String]) -> some View {
         let detail = keys.isEmpty
             ? (alert.summary.isEmpty ? alert.name : alert.summary)
             : keys.prefix(3).map { "\($0)=\(alert.labels[$0] ?? "–")" }.joined(separator: "  ")
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: GirafanaSpacing.s) {
             if alert.isSilenced {
                 Image(systemName: "bell.slash")
                     .font(.caption2)
@@ -401,9 +404,9 @@ struct AlertsView: View {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.leading, 18)
-        .padding(.trailing, 14)
-        .padding(.vertical, 9)
+        .padding(.leading, Self.instanceRowLeading)
+        .padding(.trailing, GirafanaSpacing.cardPadding)
+        .padding(.vertical, GirafanaSpacing.s)
         .contentShape(Rectangle())
     }
 
@@ -429,8 +432,8 @@ struct AlertsView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(state == .inactive ? Color.secondary : state.color.swiftUIColor)
                             .padding(.leading, GirafanaSpacing.sectionHeaderInset)
-                            .padding(.top, state == Self.ruleStateOrder.first(where: { byState[$0] != nil }) ? 0 : 12)
-                            .padding(.bottom, 6)
+                            .padding(.top, state == Self.ruleStateOrder.first(where: { byState[$0] != nil }) ? 0 : GirafanaSpacing.m)
+                            .padding(.bottom, GirafanaSpacing.xs)
                             .accessibilityAddTraits(.isHeader)
 
                         ForEach(Array(items.enumerated()), id: \.element.id) { idx, rule in
@@ -449,7 +452,7 @@ struct AlertsView: View {
                                 )
                                 .overlay(alignment: .bottom) {
                                     if !isLast {
-                                        Divider().padding(.leading, 36)
+                                        Divider().padding(.leading, GirafanaSpacing.cardPadding + Self.ruleDotSize + GirafanaSpacing.m)
                                     }
                                 }
                         }
@@ -459,7 +462,7 @@ struct AlertsView: View {
         } header: {
             pinnedSectionHeader {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: GirafanaSpacing.s) {
                         sectionHeader(
                             title: "Alert Rules",
                             count: rules.count,
@@ -471,7 +474,7 @@ struct AlertsView: View {
                             .frame(width: 200)
                     }
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: GirafanaSpacing.xs) {
                         sectionHeader(
                             title: "Alert Rules",
                             count: rules.count,
@@ -483,7 +486,7 @@ struct AlertsView: View {
                             .frame(width: 166)
                     }
 
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: GirafanaSpacing.s) {
                         sectionHeader(
                             title: "Alert Rules",
                             count: rules.count,
@@ -539,11 +542,11 @@ struct AlertsView: View {
 
         return Group {
             if isWideLayout {
-                HStack(spacing: 14) {
+                HStack(spacing: GirafanaSpacing.l) {
                     statusHeroIcon(size: 44, isClear: isClear, accent: accent)
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
+                        HStack(spacing: GirafanaSpacing.s) {
                             Text(headline)
                                 .font(.headline)
                                 .lineLimit(1)
@@ -569,11 +572,11 @@ struct AlertsView: View {
                     }
                 }
             } else {
-                HStack(alignment: .center, spacing: 12) {
+                HStack(alignment: .center, spacing: GirafanaSpacing.m) {
                     statusHeroIcon(size: 40, isClear: isClear, accent: accent)
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
+                        HStack(alignment: .center, spacing: GirafanaSpacing.s) {
                             Text(headline)
                                 .font(.headline)
                                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
@@ -603,7 +606,7 @@ struct AlertsView: View {
                 }
             }
         }
-        .padding(14)
+        .padding(GirafanaSpacing.l)
         .frame(maxWidth: .infinity, alignment: .leading)
         .girafanaCard()
     }
@@ -665,8 +668,8 @@ struct AlertsView: View {
                     .opacity(0.75)
             }
             .foregroundStyle(Color.primary)
-            .padding(.horizontal, compact ? 8 : 10)
-            .padding(.vertical, compact ? 5 : 6)
+            .padding(.horizontal, compact ? GirafanaSpacing.s : GirafanaSpacing.m)
+            .padding(.vertical, GirafanaSpacing.xs)
             .background(Color.accentColor.opacity(0.14), in: Capsule())
             .girafanaTouchArea()
             .fixedSize()
@@ -725,7 +728,7 @@ struct AlertsView: View {
     }
 
     private func notificationHintRow(_ message: String) -> some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: GirafanaSpacing.m) {
             Text(message)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -741,9 +744,9 @@ struct AlertsView: View {
     }
 
     private var otherServersAlertsBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: GirafanaSpacing.s) {
             ForEach(appState.otherServersWithAlerts, id: \.server.id) { item in
-                HStack(spacing: 10) {
+                HStack(spacing: GirafanaSpacing.m) {
                     ServerIdentityBadge(server: item.server, size: 20)
                     Text("\(item.server.displayName) has \(item.firingCount) firing alert\(item.firingCount == 1 ? "" : "s")")
                         .font(.subheadline.weight(.medium))
@@ -756,7 +759,7 @@ struct AlertsView: View {
                 }
             }
         }
-        .padding(12)
+        .padding(GirafanaSpacing.m)
         .frame(maxWidth: .infinity, alignment: .leading)
         .girafanaCard(tint: SemanticColor.red.swiftUIColor)
     }
@@ -766,14 +769,14 @@ struct AlertsView: View {
 
         // At accessibility text sizes the button goes under the text instead of squeezing it.
         let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
-            : AnyLayout(HStackLayout(spacing: 12))
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: GirafanaSpacing.m))
+            : AnyLayout(HStackLayout(spacing: GirafanaSpacing.m))
 
         return layout {
-            HStack(spacing: 12) {
+            HStack(spacing: GirafanaSpacing.m) {
             GirafanaIconTile(systemImage: isDenied ? "bell.slash" : "bell.badge", tint: .accentColor)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
                 Text(isDenied ? "Alert Notifications Are Off" : "Get Alert Notifications")
                     .font(.subheadline.weight(.semibold))
                 Text(
@@ -813,22 +816,21 @@ struct AlertsView: View {
                 .disabled(isUpdatingNotifications)
             }
         }
-        .padding(14)
+        .padding(GirafanaSpacing.l)
         .frame(maxWidth: .infinity, alignment: .leading)
         .girafanaCard()
     }
 
     /// `count` is left out where the summary card above already gives the number.
     private func sectionHeader(title: String, count: Int? = nil, tint: Color = .secondary) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: GirafanaSpacing.xs) {
             Text(title)
                 .girafanaSectionHeaderStyle()
                 .lineLimit(1)
             if let count {
                 Text("\(count)")
                     .font(.caption.weight(.semibold).monospacedDigit())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
+                    .girafanaPillPadding(.small)
                     .background(tint.opacity(0.14), in: Capsule())
                     .foregroundStyle(tint == .secondary ? .secondary : tint)
                     .fixedSize()
@@ -842,7 +844,7 @@ struct AlertsView: View {
 
     private func activeAlertCard(_ alert: GrafanaActiveAlert) -> some View {
         alertCardContent(alert)
-            .padding(14)
+            .padding(GirafanaSpacing.l)
             .modifier(AlertCardChrome(color: cardColor(for: alert)))
     }
 
@@ -857,14 +859,13 @@ struct AlertsView: View {
         let color = cardColor(for: alert)
         let isGroup = instanceCount > 1
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: GirafanaSpacing.s) {
+            HStack(spacing: GirafanaSpacing.s) {
                 Text(alert.isSilenced ? "SILENCED" : alert.severity.label)
                     .font(.system(.caption2, design: .rounded, weight: .bold))
                     .lineLimit(1)
                     .fixedSize()
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
+                    .girafanaPillPadding()
                     .background(color.opacity(0.16), in: Capsule())
                     .foregroundStyle(color)
 
@@ -886,7 +887,7 @@ struct AlertsView: View {
                     .rotationEffect(.degrees(isGroup && isExpanded ? 90 : 0))
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: GirafanaSpacing.xs) {
                 Text(alert.name)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
@@ -894,8 +895,7 @@ struct AlertsView: View {
                 if isGroup {
                     Text("×\(instanceCount)")
                         .font(.caption.weight(.bold).monospacedDigit())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
+                        .girafanaPillPadding(.small)
                         .background(color.opacity(0.14), in: Capsule())
                         .foregroundStyle(color)
                         .accessibilityHidden(true)
@@ -928,12 +928,11 @@ struct AlertsView: View {
 
             if !visibleLabels.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: GirafanaSpacing.xs) {
                         ForEach(Array(visibleLabels), id: \.key) { k, v in
                             Text("\(k)=\(v)")
                                 .font(.system(.caption2, design: .monospaced))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
+                                .girafanaPillPadding()
                                 .background(Color.girafanaSubtleBackground, in: .girafanaChip)
                                 .foregroundStyle(Color.girafanaSecondaryText)
                         }
@@ -946,23 +945,25 @@ struct AlertsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private static let ruleDotSize: CGFloat = 9
+
     private func ruleRow(_ rule: AlertRuleItem) -> some View {
         let isLarge = dynamicTypeSize.isAccessibilitySize
         // At the largest text sizes the state badge moves under the name, so the name can wrap.
         let layout = isLarge
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-            : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: GirafanaSpacing.xs))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: GirafanaSpacing.m))
         return layout {
-            HStack(alignment: .center, spacing: 12) {
+            HStack(alignment: .center, spacing: GirafanaSpacing.m) {
                 Circle()
                     .fill(rule.state.color.swiftUIColor)
-                    .frame(width: 9, height: 9)
+                    .frame(width: Self.ruleDotSize, height: Self.ruleDotSize)
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
                     Text(rule.name)
                         .font(.subheadline.weight(.medium))
                         .lineLimit(isLarge ? 3 : 1)
-                    HStack(spacing: 6) {
+                    HStack(spacing: GirafanaSpacing.xs) {
                         Text(rule.source)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(Color.girafanaSecondaryText)
@@ -985,15 +986,13 @@ struct AlertsView: View {
             // "Normal", like the group heading and the filter, not the API's "OK".
             Text(rule.state == .inactive ? "Normal" : rule.state.label)
                 .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
+                .girafanaPillPadding()
                 .background(rule.state.color.swiftUIColor.opacity(0.14), in: Capsule())
                 .foregroundStyle(rule.state.color.swiftUIColor)
-                .padding(.leading, isLarge ? 21 : 0)
+                .padding(.leading, isLarge ? Self.ruleDotSize + GirafanaSpacing.m : 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .girafanaCardRowPadding()
         .accessibilityElement(children: .combine)
     }
 
@@ -1019,8 +1018,7 @@ struct AlertDetailSheet: View {
                     HStack {
                         Text(alert.severity.label)
                             .font(.caption.bold())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
+                            .girafanaPillPadding()
                             .background(alert.severity.color.swiftUIColor.opacity(0.16), in: Capsule())
                             .foregroundStyle(alert.severity.color.swiftUIColor)
                         Spacer()
@@ -1061,8 +1059,7 @@ struct AlertDetailSheet: View {
                     }
                 }
             }
-            .navigationTitle("Alert Details")
-            .girafanaInlineTitle()
+            .girafanaScreen("Alert Details")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -1089,8 +1086,8 @@ private struct AlertCardChrome: ViewModifier {
                 Capsule()
                     .fill(color)
                     .frame(width: 4)
-                    .padding(.vertical, 14)
-                    .padding(.leading, 5)
+                    .padding(.vertical, GirafanaSpacing.l)
+                    .padding(.leading, GirafanaSpacing.xs)
             }
             .girafanaCard()
     }

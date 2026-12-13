@@ -69,27 +69,27 @@ struct GrafanaAdminSignInSheet: View {
                 Form {
                     if let errorMessage {
                         Section {
-                            HStack(alignment: .top, spacing: 10) {
+                            HStack(alignment: .top, spacing: GirafanaSpacing.m) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.red)
-                                    .padding(.top, 2)
+                                    .padding(.top, GirafanaSpacing.xxxs)
                                 Text(errorMessage)
                                     .font(.subheadline)
                                     .foregroundStyle(.red)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            .padding(.vertical, 2)
+                            .padding(.vertical, GirafanaSpacing.xxxs)
                         }
                         .id("error")
                     }
 
                     Section {
-                        HStack(alignment: .center, spacing: 12) {
+                        HStack(alignment: .center, spacing: GirafanaSpacing.m) {
                             GirafanaIconTile(systemImage: headerIcon, tint: .accentColor)
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
                                 Text(headerTitle)
                                     .font(.headline)
-                                HStack(spacing: 4) {
+                                HStack(spacing: GirafanaSpacing.xxs) {
                                     if connection.usesHTTPS {
                                         Image(systemName: "lock.fill")
                                             .font(.caption2)
@@ -103,7 +103,7 @@ struct GrafanaAdminSignInSheet: View {
                                 }
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, GirafanaSpacing.xxxs)
 
                         Text(summaryText)
                             .font(.subheadline)
@@ -111,7 +111,7 @@ struct GrafanaAdminSignInSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
 
                         if !connection.usesHTTPS {
-                            HStack(alignment: .top, spacing: 8) {
+                            HStack(alignment: .top, spacing: GirafanaSpacing.s) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.red)
                                 Text(GrafanaAdminSetup.SetupError.needsHTTPS.localizedDescription)
@@ -181,7 +181,7 @@ struct GrafanaAdminSignInSheet: View {
                             Button {
                                 submitIfReady()
                             } label: {
-                                HStack(spacing: 8) {
+                                HStack(spacing: GirafanaSpacing.s) {
                                     Spacer(minLength: 0)
                                     if isWorking {
                                         ProgressView()
@@ -193,7 +193,7 @@ struct GrafanaAdminSignInSheet: View {
                                     }
                                     Spacer(minLength: 0)
                                 }
-                                .padding(.vertical, 4)
+                                .padding(.vertical, GirafanaSpacing.xxs)
                             }
                             .buttonStyle(.borderedProminent)
                             .girafanaAccentFill()
@@ -214,10 +214,7 @@ struct GrafanaAdminSignInSheet: View {
                     }
                 }
             }
-            .navigationTitle(title)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
+            .girafanaScreen(title)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -293,7 +290,7 @@ struct GrafanaAdminSignInSheet: View {
         text: Binding<String>,
         field: Field
     ) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: GirafanaSpacing.s) {
             Group {
                 if revealSecret {
                     TextField(label, text: text, prompt: Text(prompt))

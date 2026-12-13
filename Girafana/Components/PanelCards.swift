@@ -57,8 +57,8 @@ struct StatPanelCard: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 6) {
+        VStack(alignment: .leading, spacing: GirafanaSpacing.s) {
+            HStack(alignment: .top, spacing: GirafanaSpacing.xs) {
                 Text(title)
                     .font(.system(
                         size: listsSeveralValues ? metrics.cardTitleSize : metrics.statTitleSize,
@@ -82,9 +82,9 @@ struct StatPanelCard: View, Equatable {
             case .stat(let items):
                 if items.count == 1, let item = items.first {
                     Spacer(minLength: 0)
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: GirafanaSpacing.s) {
                         if item.color != .accent {
-                            RoundedRectangle(cornerRadius: 2.5)
+                            Capsule()
                                 .fill(item.color.swiftUIColor)
                                 .frame(width: 4.5, height: max(22, metrics.statValueSize * 0.85))
                         }
@@ -108,7 +108,7 @@ struct StatPanelCard: View, Equatable {
                 } else {
                     VStack(spacing: metrics.isWide ? 8 : 6) {
                         ForEach(items) { item in
-                            HStack(spacing: 8) {
+                            HStack(spacing: GirafanaSpacing.s) {
                                 Circle()
                                     .fill(item.color.swiftUIColor)
                                     .frame(width: 8, height: 8)
@@ -120,8 +120,7 @@ struct StatPanelCard: View, Equatable {
                                 Text(item.formattedValue)
                                     .font(.system(size: metrics.badgeFontSize, weight: .semibold))
                                     .monospacedDigit()
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 3.5)
+                                    .girafanaPillPadding()
                                     .background(
                                         (item.color == .accent ? Color.girafanaTertiaryFill : item.color.swiftUIColor.opacity(0.15)),
                                         in: Capsule()
@@ -160,7 +159,7 @@ struct StatPanelCard: View, Equatable {
         if metrics.prefs.showStatSparklines {
             content()
                 .frame(height: metrics.isWide ? 34 : 26)
-                .padding(.top, 2)
+                .padding(.top, GirafanaSpacing.xxxs)
                 .accessibilityHidden(true)
         }
     }
@@ -210,8 +209,8 @@ struct GaugePanelCard: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: GirafanaSpacing.m) {
+            HStack(alignment: .center, spacing: GirafanaSpacing.s) {
                 Text(title)
                     .font(.system(size: metrics.cardTitleSize, weight: .semibold))
                     .lineLimit(2)
@@ -243,7 +242,7 @@ struct GaugePanelCard: View, Equatable {
                         radialGauge(item, size: fittedDiameter)
                     }
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, GirafanaSpacing.xs)
             case .empty:
                 Text("No data")
                     .font(.caption)
@@ -271,7 +270,7 @@ struct GaugePanelCard: View, Equatable {
         let stroke = max(8, size * 0.105)
         let arcFraction: CGFloat = 0.72
 
-        return VStack(spacing: 6) {
+        return VStack(spacing: GirafanaSpacing.xs) {
             ZStack {
                 Circle()
                     .trim(from: 0, to: arcFraction)
@@ -289,7 +288,7 @@ struct GaugePanelCard: View, Equatable {
                     .foregroundStyle(color)
                     .minimumScaleFactor(0.6)
                     .lineLimit(1)
-                    .padding(.horizontal, stroke + 4)
+                    .padding(.horizontal, stroke + GirafanaSpacing.xxs)
             }
             .frame(width: size, height: size * 0.88)
 
@@ -324,8 +323,8 @@ struct BarGaugePanelCard: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: GirafanaSpacing.m) {
+            HStack(alignment: .center, spacing: GirafanaSpacing.s) {
                 Text(title)
                     .font(.system(size: metrics.cardTitleSize, weight: .semibold))
                     .lineLimit(2)
@@ -342,8 +341,8 @@ struct BarGaugePanelCard: View, Equatable {
                 VStack(spacing: metrics.isWide ? 11 : 9) {
                     ForEach(items) { item in
                         let color = item.color == .accent ? Color.accentColor : item.color.swiftUIColor
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: GirafanaSpacing.xs) {
+                            HStack(spacing: GirafanaSpacing.s) {
                                 Text(item.label)
                                     .font(.system(size: metrics.multiStatRowSize, weight: .medium))
                                     .lineLimit(1)
@@ -412,8 +411,8 @@ struct PieChartPanelCard: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: GirafanaSpacing.m) {
+            HStack(alignment: .center, spacing: GirafanaSpacing.s) {
                 Text(title)
                     .font(.system(size: metrics.cardTitleSize, weight: .semibold))
                     .lineLimit(2)
@@ -431,13 +430,13 @@ struct PieChartPanelCard: View, Equatable {
                 let donutSize: CGFloat = useHorizontalLayout ? min(metrics.chartHeight, 175) : 132
 
                 if useHorizontalLayout {
-                    HStack(alignment: .center, spacing: 20) {
+                    HStack(alignment: .center, spacing: GirafanaSpacing.xl) {
                         donutChart(slices: slices, size: donutSize)
                         pieLegend(slices: slices, total: total)
                     }
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 } else {
-                    VStack(spacing: 14) {
+                    VStack(spacing: GirafanaSpacing.l) {
                         donutChart(slices: slices, size: donutSize)
                         pieLegend(slices: slices, total: total)
                     }
@@ -478,13 +477,13 @@ struct PieChartPanelCard: View, Equatable {
                     innerRadius: .ratio(0.60),
                     angularInset: 2
                 )
-                .cornerRadius(4)
+                .cornerRadius(GirafanaRadius.chartSector)
                 .foregroundStyle(GirafanaChartPalette.color(at: idx))
             }
             .chartLegend(.hidden)
             .frame(width: size, height: size)
 
-            VStack(spacing: 1) {
+            VStack(spacing: GirafanaSpacing.xxxs) {
                 Text("\(slices.count)")
                     .font(.system(size: round(size * 0.18), weight: .bold, design: .rounded))
                     .monospacedDigit()
@@ -499,7 +498,7 @@ struct PieChartPanelCard: View, Equatable {
         VStack(alignment: .leading, spacing: metrics.isWide ? 7 : 6) {
             ForEach(Array(slices.prefix(7).enumerated()), id: \.element.id) { idx, slice in
                 let pct = Int((slice.value / total * 100).rounded())
-                HStack(spacing: 8) {
+                HStack(spacing: GirafanaSpacing.s) {
                     Circle()
                         .fill(GirafanaChartPalette.color(at: idx))
                         .frame(width: 8, height: 8)
@@ -620,8 +619,8 @@ struct TimeSeriesPanelCard: View, Equatable {
             return (only, GirafanaChartPalette.color(at: 0), formatted)
         }()
 
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: GirafanaSpacing.s) {
+            HStack(alignment: .center, spacing: GirafanaSpacing.s) {
                 Text(title)
                     .font(.system(size: metrics.cardTitleSize, weight: .semibold))
                     .lineLimit(2)
@@ -629,15 +628,14 @@ struct TimeSeriesPanelCard: View, Equatable {
                 Spacer(minLength: 6)
                 if let single = headerSingleSeries {
                     let isScrubbing = snappedDate != nil
-                    HStack(spacing: 5) {
+                    HStack(spacing: GirafanaSpacing.xs) {
                         Circle()
                             .fill(single.color)
                             .frame(width: 7, height: 7)
                         Text(single.valueText)
                             .font(.system(size: metrics.badgeFontSize, weight: .semibold).monospacedDigit())
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
+                    .girafanaPillPadding()
                     .background(
                         isScrubbing ? single.color.opacity(0.14) : Color.girafanaTertiaryFill,
                         in: Capsule()
@@ -688,7 +686,7 @@ struct TimeSeriesPanelCard: View, Equatable {
                                     y: .value("Value", pt.value)
                                 )
                                 .foregroundStyle(color)
-                                .cornerRadius(2.5)
+                                .cornerRadius(GirafanaRadius.chartBar)
                             } else {
                                 if isSingleLine {
                                     AreaMark(
@@ -849,8 +847,7 @@ struct TimeSeriesPanelCard: View, Equatable {
                             Text(labelText)
                                 .font(.system(size: pillFontSize, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.primary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2.5)
+                                .girafanaPillPadding()
                                 .background(
                                     Capsule()
                                         .fill(Color.girafanaCardBackground)
@@ -864,7 +861,7 @@ struct TimeSeriesPanelCard: View, Equatable {
                     }
                     .allowsHitTesting(false)
                 }
-                .padding(.top, 6)
+                .padding(.top, GirafanaSpacing.xs)
                 .frame(height: effectiveChartHeight + 6)
             case .empty:
                 Text("No data in selected range")
@@ -906,11 +903,11 @@ struct TimeSeriesPanelCard: View, Equatable {
         let useCompactChips = lines.count <= 6 && maxNameLen <= 16
 
         if useCompactChips {
-            GirafanaFlowLayout(spacing: 8, lineSpacing: 6) {
+            GirafanaFlowLayout(spacing: GirafanaSpacing.s, lineSpacing: GirafanaSpacing.xs) {
                 ForEach(Array(lines.enumerated()), id: \.element.id) { idx, series in
                     let color = GirafanaChartPalette.color(at: idx)
                     let displayValue = valueFor(series: series, at: snappedDate)
-                    HStack(spacing: 5) {
+                    HStack(spacing: GirafanaSpacing.xs) {
                         Circle()
                             .fill(color)
                             .frame(width: 7, height: 7)
@@ -925,8 +922,7 @@ struct TimeSeriesPanelCard: View, Equatable {
                                 .lineLimit(1)
                         }
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
+                    .girafanaPillPadding()
                     .background(
                         isScrubbing ? color.opacity(0.14) : Color.girafanaTertiaryFill,
                         in: Capsule()
@@ -946,7 +942,7 @@ struct TimeSeriesPanelCard: View, Equatable {
                 ForEach(Array(lines.enumerated()), id: \.element.id) { idx, series in
                     let color = GirafanaChartPalette.color(at: idx)
                     let displayValue = valueFor(series: series, at: snappedDate)
-                    HStack(spacing: 6) {
+                    HStack(spacing: GirafanaSpacing.xs) {
                         Circle()
                             .fill(color)
                             .frame(width: 7, height: 7)
@@ -1260,8 +1256,8 @@ struct TablePanelCard: View {
     @State private var hoveredRowIndex: Int?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: GirafanaSpacing.m) {
+            HStack(alignment: .center, spacing: GirafanaSpacing.s) {
                 Text(title)
                     .font(.system(size: metrics.cardTitleSize, weight: .semibold))
                     .lineLimit(2)
@@ -1429,7 +1425,7 @@ struct TablePanelCard: View {
         let isResizing = resizingColumnIndex == index
         let isHovered = hoveredResizeIndex == index
 
-        HStack(spacing: 4) {
+        HStack(spacing: GirafanaSpacing.xxs) {
             if isNumeric {
                 Spacer(minLength: 0)
             }
@@ -1449,7 +1445,7 @@ struct TablePanelCard: View {
         }
         .padding(.leading, index == 0 ? 0 : 10)
         .padding(.trailing, 12)
-        .padding(.bottom, 8)
+        .padding(.bottom, GirafanaSpacing.s)
         .frame(width: width, alignment: isNumeric ? .trailing : .leading)
         .contentShape(Rectangle())
         .onTapGesture {
@@ -1513,7 +1509,7 @@ struct TablePanelCard: View {
                     .frame(width: (isResizing || isHovered) ? 2 : 1, height: (isResizing || isHovered) ? 18 : 13)
             }
             .frame(width: metrics.isWide ? 14 : 20, height: 26)
-            .padding(.bottom, 6)
+            .padding(.bottom, GirafanaSpacing.xs)
             .contentShape(Rectangle())
             .offset(x: index == allColumns.count - 1 ? 0 : (metrics.isWide ? 5 : 7))
             .girafanaColumnResizeCursor()
@@ -1626,7 +1622,7 @@ struct TablePanelCard: View {
             Image(systemName: layout.isDefault ? "slider.horizontal.3" : "slider.horizontal.3")
                 .font(.system(size: metrics.badgeFontSize))
                 .foregroundStyle(layout.isDefault ? .secondary.opacity(0.65) : Color.accentColor)
-                .padding(4)
+                .padding(GirafanaSpacing.xxs)
                 .girafanaTouchArea()
         }
         .girafanaPlainMenu()
@@ -1637,7 +1633,7 @@ struct TablePanelCard: View {
     @ViewBuilder
     private func tableFooter(totalRowCount: Int, visibleRowCount: Int) -> some View {
         if totalRowCount > 1 || !layout.columnWidths.isEmpty {
-            HStack(spacing: 8) {
+            HStack(spacing: GirafanaSpacing.s) {
                 if totalRowCount > visibleRowCount {
                     Text("Showing \(visibleRowCount) of \(totalRowCount) rows · Tap any row to inspect")
                         .font(.caption2)
@@ -1719,8 +1715,7 @@ struct TablePanelCard: View {
             Text(text)
                 .font(.system(size: metrics.badgeFontSize, weight: .semibold))
                 .lineLimit(1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2.5)
+                .girafanaPillPadding()
                 .background(badgeColor.opacity(0.15), in: Capsule())
                 .foregroundStyle(badgeColor)
         } else {
@@ -1745,7 +1740,7 @@ struct TableRowDetailSheet: View {
             List {
                 ForEach(Array(inspected.columns.enumerated()), id: \.offset) { idx, col in
                     let val = idx < inspected.cells.count ? inspected.cells[idx] : "-"
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
                         Text(col)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
@@ -1753,11 +1748,10 @@ struct TableRowDetailSheet: View {
                             .font(.system(.subheadline, design: val.count > 40 ? .monospaced : .default))
                             .girafanaSelectableText()
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, GirafanaSpacing.xxxs)
                 }
             }
-            .navigationTitle(inspected.panelTitle)
-            .girafanaInlineTitle()
+            .girafanaScreen(inspected.panelTitle)
             .toolbar {
                 ToolbarItem(placement: .girafanaSheetLeading) {
                     Button(copied ? "Copied" : "Copy") {
@@ -1789,7 +1783,7 @@ struct LogsPanelCard: View {
     let onSelect: (LogEntry) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: GirafanaSpacing.m) {
             Text(title)
                 .font(.system(size: metrics.cardTitleSize, weight: .semibold))
 
@@ -1798,7 +1792,7 @@ struct LogsPanelCard: View {
                 GirafanaSpinner(size: 20, lineWidth: 2.25)
                     .frame(maxWidth: .infinity, minHeight: 80)
             case .logs(let entries):
-                LazyVStack(alignment: .leading, spacing: 6) {
+                LazyVStack(alignment: .leading, spacing: GirafanaSpacing.xs) {
                     ForEach(entries.prefix(40)) { entry in
                         LogRowView(entry: entry, fontSize: metrics.logFontSize)
                             .contentShape(Rectangle())
@@ -1840,20 +1834,19 @@ struct LogRowView: View {
     }()
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: GirafanaSpacing.s) {
             if entry.level == "error" || entry.level == "warn" {
-                RoundedRectangle(cornerRadius: 1.5)
+                Capsule()
                     .fill(entry.levelColor.swiftUIColor)
                     .frame(width: 3)
-                    .padding(.vertical, 2)
+                    .padding(.vertical, GirafanaSpacing.xxxs)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
+                HStack(spacing: GirafanaSpacing.xs) {
                     Text(entry.level.uppercased().prefix(3))
                         .font(.system(size: max(10, fontSize - 2), weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
+                        .girafanaPillPadding(.small)
                         .background(entry.levelColor.swiftUIColor.opacity(0.16), in: .girafanaChip)
                         .foregroundStyle(entry.levelColor.swiftUIColor)
                         .accessibilityLabel(entry.levelName)
@@ -1872,13 +1865,13 @@ struct LogRowView: View {
 
                 // At the largest text sizes the instance and unit get a line of their own.
                 if dynamicTypeSize.isAccessibilitySize, !entry.instance.isEmpty || !entry.unit.isEmpty {
-                    GirafanaFlowLayout(spacing: 6, lineSpacing: 2) {
+                    GirafanaFlowLayout(spacing: GirafanaSpacing.xs, lineSpacing: GirafanaSpacing.xxxs) {
                         sourceLabels
                     }
                 }
 
                 if let structured = entry.structuredSummary {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
                         Text(structured.headline)
                             .font(.system(size: fontSize + 1, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.primary)
@@ -1886,17 +1879,16 @@ struct LogRowView: View {
 
                         if !structured.pairs.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 5) {
+                                HStack(spacing: GirafanaSpacing.xs) {
                                     ForEach(structured.pairs) { pair in
-                                        HStack(spacing: 2) {
+                                        HStack(spacing: GirafanaSpacing.xxxs) {
                                             Text("\(pair.key)=")
                                                 .foregroundStyle(Color.girafanaSecondaryText)
                                             Text(pair.value)
                                                 .foregroundStyle(.primary)
                                         }
                                         .font(.system(size: max(11, fontSize - 1), design: .monospaced))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
+                                        .girafanaPillPadding(.small)
                                         .background(Color.girafanaTertiaryFill, in: .girafanaChip)
                                     }
                                 }
@@ -1914,7 +1906,7 @@ struct LogRowView: View {
                 }
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, GirafanaSpacing.xxs)
     }
 
     @ViewBuilder
@@ -1979,8 +1971,7 @@ struct LogDetailSheet: View {
     var body: some View {
         NavigationStack {
             LogEntryDetailList(entry: entry)
-            .navigationTitle(entry.unit.isEmpty ? "Log Entry" : entry.unit)
-            .girafanaInlineTitle()
+            .girafanaScreen(entry.unit.isEmpty ? "Log Entry" : entry.unit)
             .toolbar {
                 ToolbarItem(placement: .girafanaSheetLeading) {
                     Button(copied ? "Copied" : "Copy") {
@@ -2018,7 +2009,7 @@ struct PanelPinButton: View {
                 .contentShape(Rectangle())
                 .padding(-13)
                 #else
-                .padding(3)
+                .padding(GirafanaSpacing.xxs)
                 .contentShape(Rectangle())
                 #endif
         }

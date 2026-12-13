@@ -185,8 +185,8 @@ struct LogsExplorerView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(GirafanaSpacing.cardPadding)
                             .girafanaCard(tint: .red)
-                            .padding(.horizontal, GirafanaSpacing.page)
-                            .padding(.bottom, 8)
+                            .girafanaPageMargins()
+                            .padding(.bottom, GirafanaSpacing.s)
                     }
                 }
                 // Not into the safe area: that would paint over the large title.
@@ -235,7 +235,7 @@ struct LogsExplorerView: View {
                             appState.presentPaywall(for: .liveTailLogs)
                         }
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: GirafanaSpacing.xs) {
                             Circle()
                                 .fill(isLive ? SemanticColor.green.swiftUIColor : Color.secondary.opacity(0.45))
                                 .frame(width: 8, height: 8)
@@ -249,14 +249,13 @@ struct LogsExplorerView: View {
                                     .font(.caption2.weight(.bold))
                                     .lineLimit(1)
                                     .fixedSize()
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .girafanaPillPadding(.small)
                                     .background(Color.accentColor.opacity(0.18), in: Capsule())
                                     // Primary text: accent text on its own light tint is under 4.5:1.
                                     .foregroundStyle(Color.primary)
                             }
                         }
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, GirafanaSpacing.xxs)
                         .fixedSize()
                     }
                     .accessibilityLabel("Live Tail")
@@ -383,7 +382,7 @@ struct LogsExplorerView: View {
             } description: {
                 Text("No log lines match the current filter in the last \(timeRange.label).")
             } actions: {
-                HStack(spacing: 10) {
+                HStack(spacing: GirafanaSpacing.m) {
                     if hasActiveFilters {
                         Button("Clear Filters") {
                             resetFilters()
@@ -430,8 +429,8 @@ struct LogsExplorerView: View {
                     .controlSize(.small)
                     .girafanaTouchArea()
                 }
-                .padding(.horizontal, GirafanaSpacing.page)
-                .padding(.top, 12)
+                .girafanaPageMargins()
+                .padding(.top, GirafanaSpacing.m)
 
                 LogEntryDetailList(entry: entry)
                     .scrollContentBackground(.hidden)
@@ -448,8 +447,8 @@ struct LogsExplorerView: View {
             filterChips
             if hasActiveFilters {
                 clearFiltersButton
-                    .padding(.leading, 4)
-                    .padding(.trailing, GirafanaSpacing.page - 6)
+                    .padding(.leading, GirafanaSpacing.xxs)
+                    .padding(.trailing, GirafanaSpacing.page - GirafanaSpacing.xs)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -460,15 +459,15 @@ struct LogsExplorerView: View {
     private var filterChips: some View {
         Group {
             if dynamicTypeSize.isAccessibilitySize {
-                GirafanaFlowLayout(spacing: 8, lineSpacing: 8) { chipItems }
-                    .padding(.horizontal, GirafanaSpacing.page)
-                    .padding(.vertical, 8)
+                GirafanaFlowLayout(spacing: GirafanaSpacing.s, lineSpacing: GirafanaSpacing.s) { chipItems }
+                    .girafanaPageMargins()
+                    .padding(.vertical, GirafanaSpacing.s)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) { chipItems }
-                        .padding(.horizontal, GirafanaSpacing.page)
-                        .padding(.vertical, 8)
+                    HStack(spacing: GirafanaSpacing.s) { chipItems }
+                        .girafanaPageMargins()
+                        .padding(.vertical, GirafanaSpacing.s)
                 }
                 .girafanaTrailingFade()
                 .clipped()
@@ -612,7 +611,7 @@ struct LogsExplorerView: View {
             Rectangle()
                 .fill(Color.primary.opacity(0.12))
                 .frame(width: 1, height: 16)
-                .padding(.horizontal, 2)
+                .padding(.horizontal, GirafanaSpacing.xxxs)
 
             Button {
                 selectedLevel = (selectedLevel == "errors") ? "All" : "errors"
@@ -647,14 +646,14 @@ struct LogsExplorerView: View {
             resetFilters()
             triggerFetchLogs()
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: GirafanaSpacing.xxs) {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
                 Text("Clear")
                     .font(.caption.weight(.medium))
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 6)
+            .padding(.horizontal, GirafanaSpacing.xs)
+            .padding(.vertical, GirafanaSpacing.xs)
             .foregroundStyle(.secondary)
             .girafanaTouchArea()
         }
@@ -668,8 +667,8 @@ struct LogsExplorerView: View {
         let isLarge = dynamicTypeSize.isAccessibilitySize
         // At the largest text sizes the query gets the full width and wraps; the stats go under it.
         let layout = isLarge
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(spacing: 8))
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: GirafanaSpacing.xxs))
+            : AnyLayout(HStackLayout(spacing: GirafanaSpacing.s))
         return layout {
             Button {
                 GirafanaClipboard.copy(query)
@@ -679,7 +678,7 @@ struct LogsExplorerView: View {
                     copiedQuery = false
                 }
             } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: GirafanaSpacing.xs) {
                     Text(query)
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(Color.girafanaSecondaryText)
@@ -712,8 +711,8 @@ struct LogsExplorerView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, GirafanaSpacing.page)
-        .padding(.bottom, 8)
+        .girafanaPageMargins()
+        .padding(.bottom, GirafanaSpacing.s)
     }
 
     private func menuOption(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -750,7 +749,7 @@ struct LogsExplorerView: View {
         tint: Color = .accentColor,
         isMenu: Bool = false
     ) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: GirafanaSpacing.xs) {
             Image(systemName: icon)
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(active ? tint : .secondary)
@@ -766,8 +765,7 @@ struct LogsExplorerView: View {
                     .foregroundStyle(active ? tint.opacity(0.8) : .secondary.opacity(0.75))
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .girafanaPillPadding()
         .background(active ? tint.opacity(0.16) : chipInactiveBackground, in: Capsule())
         .overlay(
             Capsule()
@@ -776,7 +774,7 @@ struct LogsExplorerView: View {
         #if os(iOS)
         // A 44 pt tall touch area without making the chip row taller: the row's own vertical
         // padding sits inside its scroll view, so the extra area still receives touches.
-        .padding(.vertical, 8)
+        .padding(.vertical, GirafanaSpacing.s)
         .contentShape(Rectangle())
         .padding(.vertical, -8)
         #else
