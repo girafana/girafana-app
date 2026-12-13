@@ -1379,6 +1379,8 @@ struct SettingsView: View {
                     PushRelaySection()
                 }
 
+                MessageChannelsSection()
+
                 // Widgets
                 Section {
                     if appState.pinnedPanels.isEmpty {

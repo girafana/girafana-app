@@ -1115,6 +1115,10 @@ public struct PushRelayWebhook: Codable, Sendable, Equatable {
     /// until the user turns it on again; the record stays so every device can say why, and so the
     /// new webhook keeps the seal key (and with it the credentials Alertmanager or Grafana has).
     public var lost: Bool?
+    /// Set only for a message channel: a webhook of its own, not tied to a Grafana server, that
+    /// scripts and services post plain messages to (see `MessageChannel`). Synced with the
+    /// webhook, so every device lists the channel under the same name.
+    public var channelName: String?
 
     public init(
         url: String,
@@ -1123,7 +1127,8 @@ public struct PushRelayWebhook: Codable, Sendable, Equatable {
         sealKey: String? = nil,
         sealed: Bool? = nil,
         ownRelay: Bool? = nil,
-        lost: Bool? = nil
+        lost: Bool? = nil,
+        channelName: String? = nil
     ) {
         self.url = url
         self.joinToken = joinToken
@@ -1132,6 +1137,7 @@ public struct PushRelayWebhook: Codable, Sendable, Equatable {
         self.sealed = sealed
         self.ownRelay = ownRelay
         self.lost = lost
+        self.channelName = channelName
     }
 
     /// The webhook token (gfr_…), the last part of the URL. A relay the user runs posts with it.
@@ -1143,6 +1149,22 @@ public struct PushRelayWebhook: Codable, Sendable, Equatable {
     public var sealedOnly: Bool {
         sealed == true || ownRelay == true
     }
+}
+
+/// A webhook on the push relay that isn't tied to a Grafana server. Scripts and services post
+/// plain messages to it, the way they would to an ntfy topic. It is a `PushRelayWebhook` with a
+/// `channelName`, keyed by the channel's own id, so it syncs through iCloud Keychain like a
+/// server's webhook.
+public struct MessageChannel: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public var webhook: PushRelayWebhook
+
+    public init(id: UUID, webhook: PushRelayWebhook) {
+        self.id = id
+        self.webhook = webhook
+    }
+
+    public var name: String { webhook.channelName ?? "" }
 }
 
 /// A relay push the notification extension showed on this device. The background alert check

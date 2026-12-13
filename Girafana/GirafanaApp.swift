@@ -77,6 +77,17 @@ struct GirafanaApp: App {
                         NSApp.activate(ignoringOtherApps: true)
                         #endif
                     }
+                    AlertNotificationManager.shared.onOpenMessageRequested = { url in
+                        #if os(macOS)
+                        if let url {
+                            NSWorkspace.shared.open(url)
+                        } else {
+                            NSApp.activate(ignoringOtherApps: true)
+                        }
+                        #else
+                        if let url { UIApplication.shared.open(url) }
+                        #endif
+                    }
                 }
                 .onOpenURL { url in
                     handleDeepLink(url)
