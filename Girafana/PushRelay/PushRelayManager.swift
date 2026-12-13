@@ -15,6 +15,10 @@ import AppKit
 /// Its URL and join token are stored in iCloud Keychain, so the user's other devices find it and
 /// join it: whether Instant Push is on for a server is the same on every device.
 ///
+/// Message channels use the same machinery: a channel is a webhook of its own, keyed by the
+/// channel's id instead of a server's, that scripts and services post plain messages to (see
+/// `MessageChannel`).
+///
 /// The background alert check keeps running alongside. It skips alerts a relay push already
 /// showed (see `RelayedAlerts`), so an alert never arrives twice, and it still catches alerts that
 /// Alertmanager doesn't route to the relay.
@@ -67,6 +71,8 @@ final class PushRelayManager {
     private(set) var subscriptions: [UUID: PushRelayClient.Subscription] = [:]
     private(set) var isWorking = false
     private(set) var lastError: String?
+    /// The user's message channels, as iCloud Keychain last had them on this device.
+    private(set) var channels: [MessageChannel] = []
 
     @ObservationIgnored private let store = CredentialStore.shared
     @ObservationIgnored private var deviceToken: String?
@@ -81,6 +87,7 @@ final class PushRelayManager {
 
     private init() {
         state = CredentialStore.shared.loadPushRelayState()
+        channels = CredentialStore.shared.loadMessageChannels()
     }
 
     var relayURL: URL {
@@ -174,7 +181,7 @@ final class PushRelayManager {
     /// Asks Apple for this device's push token when any server uses Instant Push. The app delegate
     /// hands the token to `didRegister(deviceToken:)`, which brings the relay up to date.
     func start() {
-        let usesRelay = store.loadServers().contains { !$0.isDemo && isEnabled(for: $0.id) }
+        let usesRelay = !wantedIDs().isEmpty
         if usesRelay || store.loadRelayDevice() != nil {
             registerForRemoteNotifications()
         }
@@ -225,11 +232,63 @@ final class PushRelayManager {
     /// Turns Instant Push on for a server: joins its webhook when another device already made one,
     /// or makes a new one. Afterwards `webhookURL(for:)` has the URL for Alertmanager or Grafana.
     func enable(for server: ServerProfile) async throws {
-        try await serialized { try await self.performEnable(for: server) }
+        try await serialized { try await self.performEnable(for: server.id, channelName: nil) }
         scheduleRefresh()
     }
 
-    private func performEnable(for server: ServerProfile) async throws {
+    /// Makes a message channel: a webhook of its own that scripts and services post plain
+    /// messages to. Returns the channel's id; `webhookURL(for:)` has its URL.
+    @discardableResult
+    func createChannel(named name: String) async throws -> UUID {
+        let id = UUID()
+        let name = Self.channelName(name)
+        try await serialized { try await self.performEnable(for: id, channelName: name) }
+        scheduleRefresh()
+        return id
+    }
+
+    /// Gives a channel whose webhook the relay lost a new webhook URL, under the same name.
+    func renewChannel(_ id: UUID) async throws {
+        let name = store.loadRelayWebhook(for: id)?.channelName ?? ""
+        try await serialized { try await self.performEnable(for: id, channelName: name) }
+        scheduleRefresh()
+    }
+
+    /// Renames a channel on every device. The relay doesn't know channel names: the notification
+    /// extension adds the name on the device.
+    func renameChannel(_ id: UUID, to name: String) {
+        guard var webhook = store.loadRelayWebhook(for: id), webhook.channelName != nil else { return }
+        let name = Self.channelName(name)
+        guard webhook.channelName != name else { return }
+        webhook.channelName = name
+        store.saveRelayWebhook(webhook, for: id)
+        reloadChannels()
+    }
+
+    /// Deletes a channel on every device. Its URL stops working.
+    func deleteChannel(_ id: UUID) async {
+        try? await serialized { await self.performDisable(for: id) }
+    }
+
+    /// The name a channel is saved under: trimmed, and never empty, because notifications show it.
+    nonisolated static func channelName(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Messages" : String(trimmed.prefix(100))
+    }
+
+    private func reloadChannels() {
+        let loaded = store.loadMessageChannels()
+        if loaded != channels { channels = loaded }
+    }
+
+    /// Everything this device should listen to: servers with Instant Push on, and channels.
+    private func wantedIDs() -> [UUID] {
+        let servers = store.loadServers().filter { !$0.isDemo && isEnabled(for: $0.id) }.map(\.id)
+        return servers + store.loadMessageChannels().filter { $0.webhook.lost != true }.map(\.id)
+    }
+
+    /// Turns Instant Push on for a server, or makes or renews a channel (`channelName` set).
+    private func performEnable(for id: UUID, channelName: String?) async throws {
         isWorking = true
         defer { isWorking = false }
         lastError = nil
@@ -244,26 +303,26 @@ final class PushRelayManager {
         guard let token = await pushToken() else { throw EnableError.noPushToken }
         let (device, _) = try await withDevice(token: token) { try await self.client.subscriptions($0) }
 
-        let existing = store.loadRelayWebhook(for: server.id)
+        let existing = store.loadRelayWebhook(for: id)
         if let existing, existing.lost != true {
             do {
-                subscriptions[server.id] = try await subscribe(device, server: server, webhook: existing)
+                subscriptions[id] = try await subscribe(device, id: id, webhook: existing)
                 updateDelivering()
                 return
             } catch PushRelayClient.RelayError.notFound {
                 // The old webhook is gone for good. Make a new one; the settings screen shows its URL.
             }
         }
-        let created = try await subscribe(device, server: server, webhook: nil)
+        let created = try await subscribe(device, id: id, webhook: nil)
         guard let url = created.webhookURL, let joinToken = created.joinToken else {
             throw PushRelayClient.RelayError.invalidResponse
         }
         // Another device may have turned Instant Push on at the same time, and its webhook may
         // have arrived through iCloud Keychain meanwhile. Use that one and drop this new one, so
         // the devices don't end up on different URLs.
-        if let other = Self.otherDevicesWebhook(store.loadRelayWebhook(for: server.id), replacing: existing) {
+        if let other = Self.otherDevicesWebhook(store.loadRelayWebhook(for: id), replacing: existing) {
             try? await client.unsubscribe(device, hookID: created.hookId)
-            subscriptions[server.id] = try await subscribe(device, server: server, webhook: other)
+            subscriptions[id] = try await subscribe(device, id: id, webhook: other)
             updateDelivering()
             return
         }
@@ -274,11 +333,13 @@ final class PushRelayManager {
             joinToken: joinToken,
             hookID: created.hookId,
             sealKey: existing?.sealKey ?? RelayPushContent.makeKey(),
-            ownRelay: existing?.ownRelay
+            ownRelay: existing?.ownRelay,
+            channelName: channelName ?? existing?.channelName
         )
-        store.saveRelayWebhook(webhook, for: server.id)
-        subscriptions[server.id] = created
+        store.saveRelayWebhook(webhook, for: id)
+        subscriptions[id] = created
         updateDelivering()
+        reloadChannels()
     }
 
     /// The webhook another device saved while this one made a new one, if any. Only a different
@@ -295,26 +356,27 @@ final class PushRelayManager {
     /// Turns Instant Push off for a server on every device: this device leaves the webhook and it
     /// is removed from iCloud Keychain, so the other devices leave it on their next refresh.
     func disable(for server: ServerProfile) async {
-        try? await serialized { await self.performDisable(for: server) }
+        try? await serialized { await self.performDisable(for: server.id) }
     }
 
-    private func performDisable(for server: ServerProfile) async {
+    private func performDisable(for id: UUID) async {
         isWorking = true
         defer { isWorking = false }
         lastError = nil
 
-        var hookIDs = Set([subscriptions[server.id]?.hookId, store.loadRelayWebhook(for: server.id)?.hookID].compactMap { $0 })
+        var hookIDs = Set([subscriptions[id]?.hookId, store.loadRelayWebhook(for: id)?.hookID].compactMap { $0 })
         if let device = store.loadRelayDevice() {
             if let list = try? await client.subscriptions(device) {
-                hookIDs.formUnion(list.subscriptions.filter { $0.ref == server.id.uuidString }.map(\.hookId))
+                hookIDs.formUnion(list.subscriptions.filter { $0.ref == id.uuidString }.map(\.hookId))
             }
             for hookID in hookIDs {
                 try? await client.unsubscribe(device, hookID: hookID)
             }
         }
-        store.deleteRelayWebhook(for: server.id)
-        subscriptions[server.id] = nil
+        store.deleteRelayWebhook(for: id)
+        subscriptions[id] = nil
         updateDelivering()
+        reloadChannels()
     }
 
     /// Turns Critical Alerts on or off for this device. They need the user's separate permission.
@@ -337,12 +399,17 @@ final class PushRelayManager {
     }
 
     func sendTest(for server: ServerProfile, critical: Bool) async throws {
-        try await serialized { try await self.performSendTest(for: server, critical: critical) }
+        try await sendTest(for: server.id, critical: critical)
     }
 
-    private func performSendTest(for server: ServerProfile, critical: Bool) async throws {
+    /// Sends a test push for a server's or a channel's webhook to this device.
+    func sendTest(for id: UUID, critical: Bool) async throws {
+        try await serialized { try await self.performSendTest(for: id, critical: critical) }
+    }
+
+    private func performSendTest(for id: UUID, critical: Bool) async throws {
         guard let device = store.loadRelayDevice() else { throw PushRelayClient.RelayError.unauthorized }
-        let hookID = subscriptions[server.id]?.hookId ?? store.loadRelayWebhook(for: server.id)?.hookID
+        let hookID = subscriptions[id]?.hookId ?? store.loadRelayWebhook(for: id)?.hookID
         do {
             try await client.sendTest(device, hookID: hookID, critical: critical)
         } catch let error as PushRelayClient.RelayError where error.needsNewPushToken {
@@ -380,7 +447,8 @@ final class PushRelayManager {
     }
 
     private func performRefresh() async {
-        let wanted = store.loadServers().filter { !$0.isDemo && isEnabled(for: $0.id) }
+        reloadChannels()
+        let wanted = wantedIDs()
         guard !wanted.isEmpty || store.loadRelayDevice() != nil else {
             subscriptions = [:]
             updateDelivering()
@@ -405,31 +473,31 @@ final class PushRelayManager {
 
             var byServer: [UUID: PushRelayClient.Subscription] = [:]
             if notificationsOn {
-                for server in wanted {
-                    guard let webhook = store.loadRelayWebhook(for: server.id) else { continue }
-                    let options = options(for: server)
+                for id in wanted {
+                    guard let webhook = store.loadRelayWebhook(for: id) else { continue }
+                    let options = options()
                     if let current = remote[webhook.hookID],
-                       current.ref == server.id.uuidString,
+                       current.ref == id.uuidString,
                        current.critical == options.critical,
                        current.resolved == options.resolved,
                        (current.label ?? "") == options.label,
                        webhook.sealed != true || current.sealed == true
                     {
-                        byServer[server.id] = current
-                        rememberSealed(current, server: server)
+                        byServer[id] = current
+                        rememberSealed(current, id: id)
                         continue
                     }
                     do {
                         // Also brings the webhook back under the same URL if the relay lost it.
-                        let joined = try await subscribe(device, server: server, webhook: webhook)
-                        byServer[server.id] = joined
-                        rememberSealed(joined, server: server)
+                        let joined = try await subscribe(device, id: id, webhook: webhook)
+                        byServer[id] = joined
+                        rememberSealed(joined, id: id)
                     } catch PushRelayClient.RelayError.notFound {
                         // The relay deleted this webhook and couldn't restore it (it was made
                         // before webhooks could be). Turn Instant Push off rather than quietly
                         // making a URL Alertmanager doesn't know: the background check covers
                         // this server until it's back on, and every device says why.
-                        markLost(webhook, server: server)
+                        markLost(webhook, id: id)
                     }
                 }
             }
@@ -443,6 +511,7 @@ final class PushRelayManager {
 
             subscriptions = byServer
             updateDelivering()
+            reloadChannels()
             lastError = nil
         } catch {
             lastError = error.localizedDescription
@@ -455,7 +524,7 @@ final class PushRelayManager {
         let resolved: Bool
     }
 
-    private func options(for server: ServerProfile) -> SubscriptionOptions {
+    private func options() -> SubscriptionOptions {
         SubscriptionOptions(
             // The relay doesn't get server names: the notification extension adds them on the
             // device. An empty label clears one an earlier version sent.
@@ -468,24 +537,24 @@ final class PushRelayManager {
     /// Keeps the webhook's sealed-only lock with the webhook in iCloud Keychain, so a restored
     /// webhook gets it back. Reads the record again first: the one read before the relay answered
     /// may be stale by now.
-    private func rememberSealed(_ subscription: PushRelayClient.Subscription, server: ServerProfile) {
+    private func rememberSealed(_ subscription: PushRelayClient.Subscription, id: UUID) {
         guard subscription.sealed == true,
-              var webhook = store.loadRelayWebhook(for: server.id),
+              var webhook = store.loadRelayWebhook(for: id),
               webhook.hookID == subscription.hookId,
               webhook.sealed != true
         else {
             return
         }
         webhook.sealed = true
-        store.saveRelayWebhook(webhook, for: server.id)
+        store.saveRelayWebhook(webhook, for: id)
     }
 
     /// Notes that the relay lost the webhook for good, unless the record changed meanwhile (for
     /// example because the user turned Instant Push off and on).
-    private func markLost(_ webhook: PushRelayWebhook, server: ServerProfile) {
-        guard var current = store.loadRelayWebhook(for: server.id), current.hookID == webhook.hookID else { return }
+    private func markLost(_ webhook: PushRelayWebhook, id: UUID) {
+        guard var current = store.loadRelayWebhook(for: id), current.hookID == webhook.hookID else { return }
         current.lost = true
-        store.saveRelayWebhook(current, for: server.id)
+        store.saveRelayWebhook(current, for: id)
     }
 
     /// Runs `request` with this install's relay device. When the relay doesn't know the device,
@@ -508,14 +577,14 @@ final class PushRelayManager {
 
     private func subscribe(
         _ device: PushRelayDevice,
-        server: ServerProfile,
+        id: UUID,
         webhook: PushRelayWebhook?
     ) async throws -> PushRelayClient.Subscription {
-        let options = options(for: server)
+        let options = options()
         return try await client.subscribe(
             device,
             webhook: webhook,
-            ref: server.id.uuidString,
+            ref: id.uuidString,
             label: options.label,
             critical: options.critical,
             resolved: options.resolved

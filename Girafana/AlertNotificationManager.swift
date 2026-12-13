@@ -114,6 +114,8 @@ final class AlertNotificationManager: NSObject, UNUserNotificationCenterDelegate
     private var badgeSyncNeedsRetry = false
     private var badgeSyncForceZeroWhenDisabled = false
     var onOpenAlertsRequested: ((UUID?) -> Void)?
+    /// Called when the user taps a message from a message channel, with the page it links to.
+    var onOpenMessageRequested: ((URL?) -> Void)?
     /// Called when a relay push arrives while Girafana is open, so the alert list can catch up.
     var onRelayPushPresented: (() -> Void)?
 
@@ -794,7 +796,10 @@ final class AlertNotificationManager: NSObject, UNUserNotificationCenterDelegate
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        if notification.request.trigger is UNPushNotificationTrigger {
+        // A message to a channel says nothing about alerts, so there's nothing to refresh.
+        if notification.request.trigger is UNPushNotificationTrigger,
+           !RelayPushContent.isMessage(notification.request.content.userInfo)
+        {
             Task { @MainActor in
                 AlertNotificationManager.shared.onRelayPushPresented?()
             }
@@ -807,7 +812,17 @@ final class AlertNotificationManager: NSObject, UNUserNotificationCenterDelegate
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        let rawServerID = response.notification.request.content.userInfo["serverID"] as? String
+        let userInfo = response.notification.request.content.userInfo
+        if RelayPushContent.isMessage(userInfo) {
+            // A message to a channel opens the page it links to, if any, and otherwise just the app.
+            let url = RelayPushContent.clickURL(userInfo)
+            Task { @MainActor in
+                AlertNotificationManager.shared.onOpenMessageRequested?(url)
+            }
+            completionHandler()
+            return
+        }
+        let rawServerID = userInfo["serverID"] as? String
         let serverID = rawServerID.flatMap(UUID.init(uuidString:))
         Task { @MainActor in
             AlertNotificationManager.shared.onOpenAlertsRequested?(serverID)
