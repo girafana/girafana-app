@@ -18,10 +18,10 @@ struct AppleTVCodeScanner: View {
             case nil:
                 ProgressView()
             case .granted:
-                VStack(spacing: 20) {
+                VStack(spacing: GirafanaSpacing.xl) {
                     QRCodeCameraView(onCode: handle)
                         .aspectRatio(1, contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .clipShape(.girafanaCard)
                         .accessibilityHidden(true)
 
                     Text(sawOtherCode
@@ -32,7 +32,7 @@ struct AppleTVCodeScanner: View {
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(24)
+                .padding(GirafanaSpacing.xxl)
                 .frame(maxHeight: .infinity, alignment: .top)
             case .denied:
                 ContentUnavailableView {

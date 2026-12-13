@@ -43,7 +43,7 @@ struct TVSettingsView: View {
                         Task { await appState.switchServer(to: server.id) }
                     }
                 } label: {
-                    HStack(spacing: 20) {
+                    HStack(spacing: GirafanaTVSpacing.m) {
                         Circle()
                             .fill(server.color.swiftUIColor)
                             .frame(width: 18, height: 18)

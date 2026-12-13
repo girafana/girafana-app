@@ -200,7 +200,7 @@ struct GirafanaApp: App {
                 .environment(appState)
                 .environment(purchaseManager)
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: GirafanaSpacing.xxs) {
                 Image(systemName: appState.firingAlertCount > 0 ? "bell.badge.fill" : "chart.bar.xaxis")
                 if appState.firingAlertCount > 0 {
                     Text("\(appState.firingAlertCount)")
@@ -526,20 +526,20 @@ struct ICloudLookView: View {
     @Environment(AppState.self) private var appState
 
     var body: some View {
-        VStack(spacing: 26) {
+        VStack(spacing: GirafanaSpacing.sectionGap) {
             Image("GiraffeMascot")
                 .resizable()
                 .scaledToFill()
                 .frame(width: 96, height: 96)
-                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .clipShape(RoundedRectangle.girafanaIcon(size: 96))
                 .shadow(color: Color.accentColor.opacity(0.28), radius: 16, y: 8)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    RoundedRectangle.girafanaIcon(size: 96)
                         .strokeBorder(.white.opacity(0.16), lineWidth: 1)
                 )
                 .accessibilityHidden(true)
 
-            VStack(spacing: 12) {
+            VStack(spacing: GirafanaSpacing.m) {
                 GirafanaSpinner(size: 28)
                     .accessibilityHidden(true)
                 Text("Checking iCloud for Servers…")
@@ -558,13 +558,17 @@ struct ICloudLookView: View {
             }
             .buttonStyle(.bordered)
         }
-        .padding(32)
-        .frame(maxWidth: 420)
+        .padding(GirafanaSpacing.xxxl)
+        .frame(maxWidth: GirafanaSpacing.readableWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
 struct OnboardingView: View {
+    /// A divider between the server fields starts at the field's text, past its 20-pt icon, as a
+    /// grouped list's separator does.
+    private static let fieldDividerInset = GirafanaSpacing.cardPadding + 20 + GirafanaSpacing.m
+
     @Environment(AppState.self) private var appState
     @Environment(PurchaseManager.self) private var purchases
     @State private var nameText = ""
@@ -626,20 +630,20 @@ struct OnboardingView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 26) {
-                VStack(spacing: 14) {
+            VStack(spacing: GirafanaSpacing.sectionGap) {
+                VStack(spacing: GirafanaSpacing.l) {
                     Image("GiraffeMascot")
                         .resizable()
                         .scaledToFill()
                         .frame(width: 96, height: 96)
-                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        .clipShape(RoundedRectangle.girafanaIcon(size: 96))
                         .shadow(color: Color.accentColor.opacity(0.28), radius: 16, y: 8)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            RoundedRectangle.girafanaIcon(size: 96)
                                 .strokeBorder(.white.opacity(0.16), lineWidth: 1)
                         )
 
-                    VStack(spacing: 6) {
+                    VStack(spacing: GirafanaSpacing.xs) {
                         Text("Girafana")
                             .font(.system(.largeTitle, design: .rounded, weight: .bold))
 
@@ -647,14 +651,14 @@ struct OnboardingView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, GirafanaSpacing.m)
                     }
                 }
-                .padding(.top, 32)
+                .padding(.top, GirafanaSpacing.xxxl)
 
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: GirafanaSpacing.l) {
                     if let server = serverNeedingSignIn {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
                             Text("Sign In to \(server.displayName)")
                                 .font(.headline)
                             Text("This server was added on another device. Enter a token or password to use it here.")
@@ -662,7 +666,7 @@ struct OnboardingView: View {
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, GirafanaSpacing.xxs)
                     } else {
                         HStack {
                             Text("Grafana Server")
@@ -679,13 +683,13 @@ struct OnboardingView: View {
                             // segmented control re-measured and grew on first selection.
                             .fixedSize()
                         }
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, GirafanaSpacing.xxs)
                     }
 
                     VStack(spacing: 0) {
                         if let server = serverNeedingSignIn {
                             // The address is fixed: this sign-in belongs to that server.
-                            HStack(spacing: 10) {
+                            HStack(spacing: GirafanaSpacing.m) {
                                 Image(systemName: "globe")
                                     .foregroundStyle(.secondary)
                                     .frame(width: 20)
@@ -696,22 +700,20 @@ struct OnboardingView: View {
                                     .textSelection(.enabled)
                                 Spacer(minLength: 0)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 13)
+                            .girafanaCardRowPadding()
                         } else {
-                            HStack(spacing: 10) {
+                            HStack(spacing: GirafanaSpacing.m) {
                                 Image(systemName: "tag")
                                     .foregroundStyle(.secondary)
                                     .frame(width: 20)
                                 TextField("Name (optional, e.g. Production)", text: $nameText)
                                     .textFieldStyle(.plain)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 13)
+                            .girafanaCardRowPadding()
 
-                            Divider().padding(.leading, 44)
+                            Divider().padding(.leading, Self.fieldDividerInset)
 
-                            HStack(spacing: 10) {
+                            HStack(spacing: GirafanaSpacing.m) {
                                 Image(systemName: "globe")
                                     .foregroundStyle(.secondary)
                                     .frame(width: 20)
@@ -724,15 +726,14 @@ struct OnboardingView: View {
                                         }
                                     }
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 13)
+                            .girafanaCardRowPadding()
                         }
 
                         if effectiveAuthMethod != .anonymous {
-                            Divider().padding(.leading, 44)
+                            Divider().padding(.leading, Self.fieldDividerInset)
 
                             if effectiveAuthMethod == .basicAuth {
-                                HStack(spacing: 10) {
+                                HStack(spacing: GirafanaSpacing.m) {
                                     Image(systemName: "person.fill")
                                         .foregroundStyle(.secondary)
                                         .frame(width: 20)
@@ -746,13 +747,12 @@ struct OnboardingView: View {
                                             .girafanaCodeInput()
                                     }
                                 }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 13)
+                                .girafanaCardRowPadding()
 
-                                Divider().padding(.leading, 44)
+                                Divider().padding(.leading, Self.fieldDividerInset)
                             }
 
-                            HStack(spacing: 10) {
+                            HStack(spacing: GirafanaSpacing.m) {
                                 Image(systemName: "key.fill")
                                     .foregroundStyle(.secondary)
                                     .frame(width: 20)
@@ -778,14 +778,13 @@ struct OnboardingView: View {
                                     .foregroundStyle(Color.accentColor)
                                 }
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 13)
+                            .girafanaCardRowPadding()
                         }
                     }
                     .girafanaCard()
 
                     DisclosureGroup(isExpanded: $showAdvancedOptions) {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: GirafanaSpacing.m) {
                             Toggle("Trust Self-Signed Certificate", isOn: $allowInvalidTLS)
                                 .font(.subheadline)
                                 // Signing in leaves the server's own settings as they are.
@@ -794,15 +793,14 @@ struct OnboardingView: View {
                             Divider()
 
                             HStack {
-                                HStack(spacing: 5) {
+                                HStack(spacing: GirafanaSpacing.xs) {
                                     Text("Custom HTTP Headers")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                     if !purchases.isPro {
                                         Text("PRO")
                                             .font(.system(.caption2, design: .rounded, weight: .bold))
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1.5)
+                                            .girafanaPillPadding(.small)
                                             .background(Color.accentColor.opacity(0.16), in: Capsule())
                                             // Primary text: accent text on its own light tint is under 4.5:1.
                                             .foregroundStyle(Color.primary)
@@ -843,10 +841,10 @@ struct OnboardingView: View {
                             .buttonStyle(.plain)
                             .foregroundStyle(Color.accentColor)
                         }
-                        .padding(.top, 10)
+                        .padding(.top, GirafanaSpacing.m)
                     } label: {
                         let hasAdvancedConfig = allowInvalidTLS || !customHeaders.filter(\.isValid).isEmpty
-                        HStack(spacing: 8) {
+                        HStack(spacing: GirafanaSpacing.s) {
                             Image(systemName: "network.badge.shield.half.filled")
                                 .foregroundStyle(.secondary)
                             Text("Proxy Headers & TLS")
@@ -854,8 +852,7 @@ struct OnboardingView: View {
                                 .foregroundStyle(.primary)
                             Text("Configured")
                                 .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
+                                .girafanaPillPadding(.small)
                                 .background(Color.accentColor.opacity(0.15), in: Capsule())
                                 // Primary text: accent text on its own light tint is under 4.5:1.
                                 .foregroundStyle(Color.primary)
@@ -864,25 +861,24 @@ struct OnboardingView: View {
                         }
                         .animation(.easeInOut(duration: 0.15), value: hasAdvancedConfig)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
+                    .girafanaCardRowPadding()
                     .girafanaCard()
 
                     if let errorMessage {
-                        HStack(spacing: 8) {
+                        HStack(spacing: GirafanaSpacing.s) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.red)
                             Text(errorMessage)
                                 .font(.footnote)
                                 .foregroundStyle(.red)
                         }
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, GirafanaSpacing.xxs)
                     }
 
                     Button {
                         Task { await connect() }
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: GirafanaSpacing.s) {
                             if isConnecting {
                                 GirafanaSpinner(size: 14, lineWidth: 2, tint: .white)
                                 Text("Connecting…")
@@ -895,19 +891,19 @@ struct OnboardingView: View {
                             }
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, GirafanaSpacing.xxs)
                     }
                     .buttonStyle(.borderedProminent)
                     .girafanaAccentFill()
                     .controlSize(.large)
                     .disabled(!canConnect)
-                    .padding(.top, 4)
+                    .padding(.top, GirafanaSpacing.xxs)
 
                     if let server = serverNeedingSignIn {
                         // This server counts toward the free one-server limit, so without Pro the
                         // way to another server is removing this one.
                         let canAddServer = appState.canAddAnotherRealServer(isPro: purchases.isPro)
-                        VStack(spacing: 14) {
+                        VStack(spacing: GirafanaSpacing.l) {
                             Button(canAddServer ? "Add a Different Server" : "Add Another Server (Pro)") {
                                 if canAddServer {
                                     addingDifferentServer = true
@@ -947,41 +943,41 @@ struct OnboardingView: View {
                     Button {
                         Task { await appState.activateDemoServer() }
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: GirafanaSpacing.s) {
                             Image(systemName: "sparkles")
                                 .font(.subheadline.weight(.semibold))
                             Text("Try Offline Demo")
                                 .fontWeight(.semibold)
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, GirafanaSpacing.xxs)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.large)
                     .disabled(isConnecting)
 
-                    HStack(alignment: .top, spacing: 8) {
+                    HStack(alignment: .top, spacing: GirafanaSpacing.s) {
                         Image(systemName: "lock.shield")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .padding(.top, 1)
+                            .padding(.top, GirafanaSpacing.xxxs)
                         Text("Create a Viewer token in Grafana under Administration → Service Accounts, or use Basic Auth. Credentials and proxy headers stay locally in your Apple Keychain.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, GirafanaSpacing.xxs)
 
                     Text("Girafana is an independent client for Grafana® OSS. Not affiliated with, endorsed by, or sponsored by Grafana Labs.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 4)
+                        .padding(.top, GirafanaSpacing.xxs)
                 }
             }
-            .frame(maxWidth: 460)
-            .padding(.horizontal, 20)
-            .padding(.bottom, 32)
+            .frame(maxWidth: GirafanaSpacing.readableWidth)
+            .girafanaPageMargins()
+            .padding(.bottom, GirafanaSpacing.xxxl)
             .frame(maxWidth: .infinity)
         }
         .background(Color.girafanaGroupedBackground)

@@ -20,8 +20,7 @@ struct ServerIdentityBadge: View {
 
     var body: some View {
         let tint = server.color.swiftUIColor
-        let radius = max(5, size * 0.28)
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let shape = RoundedRectangle.girafanaIcon(size: size)
 
         if let customData = server.customIconData,
            let decoded = ServerIconCodec.cachedIcon(for: customData)
@@ -171,7 +170,7 @@ struct ServerSwitcherMenu: View {
     }
 
     private func label(active: ServerProfile) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: GirafanaSpacing.s) {
             ServerIdentityBadge(server: active, size: 18)
             Text(active.displayName)
                 .font(.subheadline.weight(.semibold))
@@ -183,8 +182,8 @@ struct ServerSwitcherMenu: View {
         }
         .frame(maxWidth: 180, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, usesNativeToolbarGlass ? 4 : 9)
-        .padding(.vertical, usesNativeToolbarGlass ? 0 : 5)
+        .padding(.horizontal, usesNativeToolbarGlass ? GirafanaSpacing.xxs : GirafanaSpacing.s)
+        .padding(.vertical, usesNativeToolbarGlass ? 0 : GirafanaSpacing.xs)
         .background {
             if !usesNativeToolbarGlass {
                 Capsule().fill(Color.girafanaTertiaryFill)
@@ -206,8 +205,8 @@ struct CustomHeaderEditorRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: GirafanaSpacing.xs) {
+            HStack(spacing: GirafanaSpacing.s) {
                 TextField("Header Name", text: $header.name, prompt: Text("CF-Access-Client-Id"))
                     .girafanaCodeInput()
                     .font(.subheadline)
@@ -221,7 +220,7 @@ struct CustomHeaderEditorRow: View {
                 .accessibilityLabel("Remove header")
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: GirafanaSpacing.s) {
                 if looksSensitive && !revealValue {
                     SecureField("Header Value", text: $header.value, prompt: Text("Value"))
                         .girafanaCodeInput()
@@ -246,7 +245,7 @@ struct CustomHeaderEditorRow: View {
                 }
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, GirafanaSpacing.xxxs)
     }
 }
 
@@ -378,7 +377,7 @@ struct ServerEditorSheet: View {
                         case .basicAuth:
                             TextField("Username", text: $usernameText, prompt: Text("admin"))
                                 .girafanaCodeInput()
-                            HStack(spacing: 8) {
+                            HStack(spacing: GirafanaSpacing.s) {
                                 SecureField(
                                     (isEditing && editing?.authMethod == .basicAuth) ? "New Password" : "Password",
                                     text: $tokenText,
@@ -398,7 +397,7 @@ struct ServerEditorSheet: View {
                                 }
                             }
                         case .bearerToken:
-                            HStack(spacing: 8) {
+                            HStack(spacing: GirafanaSpacing.s) {
                                 SecureField(
                                     (isEditing && editing?.authMethod == .bearerToken) ? "New Token" : "Service Token",
                                     text: $tokenText,
@@ -465,7 +464,7 @@ struct ServerEditorSheet: View {
                             }
                         }
 
-                        HStack(spacing: 14) {
+                        HStack(spacing: GirafanaSpacing.l) {
                             Button {
                                 if purchases.isPro {
                                     customHeaders.append(CustomHTTPHeader())
@@ -497,7 +496,7 @@ struct ServerEditorSheet: View {
 
                         Toggle("Trust Self-Signed Certificate", isOn: $allowInvalidTLS)
                     } header: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: GirafanaSpacing.xs) {
                             Text("Reverse Proxy & TLS")
                             if !purchases.isPro {
                                 Text("Headers: Pro")
@@ -511,7 +510,7 @@ struct ServerEditorSheet: View {
                 }
 
                 Section("Appearance & Monitoring") {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: GirafanaSpacing.m) {
                         Text("Server Color")
                             .font(.subheadline)
                         HStack(spacing: 0) {
@@ -542,10 +541,10 @@ struct ServerEditorSheet: View {
                                 .accessibilityAddTraits(isSelected ? .isSelected : [])
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, GirafanaSpacing.xxxs)
                     }
 
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: GirafanaSpacing.m) {
                         Text("Server Icon")
                             .font(.subheadline)
 
@@ -560,16 +559,16 @@ struct ServerEditorSheet: View {
                             isDemo: editing?.isDemo ?? false
                         )
 
-                        HStack(spacing: 12) {
+                        HStack(spacing: GirafanaSpacing.m) {
                             ServerIdentityBadge(server: previewProfile, size: 36)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
+                                HStack(spacing: GirafanaSpacing.s) {
                                     Button {
                                         showingIconImporter = true
                                     } label: {
                                         if isImportingIcon {
-                                            HStack(spacing: 6) {
+                                            HStack(spacing: GirafanaSpacing.xs) {
                                                 GirafanaSpinner(size: 12, lineWidth: 1.75)
                                                 Text("Importing…")
                                             }
@@ -600,7 +599,7 @@ struct ServerEditorSheet: View {
 
                             Spacer(minLength: 0)
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, GirafanaSpacing.xxxs)
 
                         if let iconImportError {
                             Text(iconImportError)
@@ -672,7 +671,7 @@ struct ServerEditorSheet: View {
                                 .accessibilityAddTraits(isSelected ? .isSelected : [])
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, GirafanaSpacing.xxxs)
                     }
 
                     Toggle("Monitor Alerts in Background", isOn: $alertsEnabled)
@@ -680,7 +679,7 @@ struct ServerEditorSheet: View {
 
                 if let errorMessage {
                     Section {
-                        HStack(spacing: 8) {
+                        HStack(spacing: GirafanaSpacing.s) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.red)
                             Text(errorMessage)
@@ -717,8 +716,7 @@ struct ServerEditorSheet: View {
                 Text("This removes the server's Keychain credentials, favorites, and pinned widget panels from this device.")
             }
             .girafanaGroupedFormStyle()
-            .navigationTitle(isEditing ? "Edit Server" : "Add Grafana Server")
-            .girafanaInlineTitle()
+            .girafanaScreen(isEditing ? "Edit Server" : "Add Grafana Server")
             .toolbar {
                 #if os(macOS)
                 if editing != nil {
@@ -957,14 +955,14 @@ struct SettingsView: View {
             Form {
                 // Branded Header
                 Section {
-                    HStack(spacing: 14) {
+                    HStack(spacing: GirafanaSpacing.l) {
                         Image("GiraffeMascot")
                             .resizable()
                             .scaledToFill()
                             .frame(width: 52, height: 52)
-                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .clipShape(.girafanaIcon(size: 52))
 
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
                             #if os(macOS)
                             let headerTitle = appState.hasMultipleServers
                                 ? "Girafana"
@@ -972,21 +970,20 @@ struct SettingsView: View {
                             #else
                             let headerTitle = appState.activeServer?.displayName ?? "Girafana"
                             #endif
-                            HStack(spacing: 6) {
+                            HStack(spacing: GirafanaSpacing.xs) {
                                 Text(headerTitle)
                                     .font(.headline)
                                     .lineLimit(1)
                                 Text(appState.isDemoActive ? "Offline Demo" : "Connected")
                                     .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
+                                    .girafanaPillPadding(.small)
                                     .background(
                                         (appState.isDemoActive ? Color.teal : SemanticColor.green.swiftUIColor).opacity(0.16),
                                         in: Capsule()
                                     )
                                     .foregroundStyle(appState.isDemoActive ? AnyShapeStyle(.primary) : AnyShapeStyle(SemanticColor.green.swiftUIColor))
                             }
-                            HStack(spacing: 5) {
+                            HStack(spacing: GirafanaSpacing.xs) {
                                 #if os(macOS)
                                 if appState.hasMultipleServers {
                                     Image(systemName: "server.rack")
@@ -1032,17 +1029,17 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, GirafanaSpacing.xxs)
                 }
 
                 // Girafana Pro
                 Section {
                     if purchases.isPro {
-                        HStack(spacing: 12) {
+                        HStack(spacing: GirafanaSpacing.m) {
                             Image(systemName: "checkmark.seal.fill")
                                 .font(.title3)
                                 .foregroundStyle(SemanticColor.green.swiftUIColor)
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
                                 Text(purchases.entitlement.statusSummary)
                                     .font(.subheadline.weight(.semibold))
                                 if let exp = purchases.entitlement.expirationDate {
@@ -1056,12 +1053,12 @@ struct SettingsView: View {
                                 }
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, GirafanaSpacing.xxxs)
                     } else {
                         Button {
                             appState.presentPaywall()
                         } label: {
-                            HStack(spacing: 12) {
+                            HStack(spacing: GirafanaSpacing.m) {
                                 ZStack {
                                     RoundedRectangle.girafanaTile
                                         .fill(Color.accentColor.opacity(0.15))
@@ -1070,7 +1067,7 @@ struct SettingsView: View {
                                         .font(.subheadline.weight(.bold))
                                         .foregroundStyle(Color.accentColor)
                                 }
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
                                     Text("Upgrade to Girafana Pro")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
@@ -1084,7 +1081,7 @@ struct SettingsView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.tertiary)
                             }
-                            .padding(.vertical, 3)
+                            .padding(.vertical, GirafanaSpacing.xxs)
                         }
                         .buttonStyle(.plain)
                     }
@@ -1109,8 +1106,7 @@ struct SettingsView: View {
                             if !appState.canAddAnotherRealServer(isPro: purchases.isPro) {
                                 Text("PRO")
                                     .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .girafanaPillPadding(.small)
                                     .background(Color.accentColor.opacity(0.16), in: Capsule())
                                     // Primary text: accent text on its own light tint is under 4.5:1.
                                     .foregroundStyle(Color.primary)
@@ -1292,8 +1288,7 @@ struct SettingsView: View {
                             if !appState.isRotating && !appState.canUseWallboardRotation(isPro: purchases.isPro) {
                                 Text("PRO")
                                     .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .girafanaPillPadding(.small)
                                     .background(Color.accentColor.opacity(0.16), in: Capsule())
                                     // Primary text: accent text on its own light tint is under 4.5:1.
                                     .foregroundStyle(Color.primary)
@@ -1341,8 +1336,7 @@ struct SettingsView: View {
                     LabeledContent("System Permission") {
                         Text(permissionLabel)
                             .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
+                            .girafanaPillPadding()
                             .background(permissionColor.opacity(0.15), in: Capsule())
                             .foregroundStyle(permissionColor)
                     }
@@ -1393,7 +1387,7 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(appState.pinnedPanels) { pinned in
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
                                 Text(pinned.panelTitle)
                                     .font(.subheadline.weight(.medium))
                                 let serverLabel = appState.hasMultipleServers
@@ -1425,7 +1419,7 @@ struct SettingsView: View {
                         : "Datasources (\(appState.datasources.count))"
                 ) {
                     ForEach(appState.datasources) { ds in
-                        HStack(spacing: 10) {
+                        HStack(spacing: GirafanaSpacing.m) {
                             Image(systemName: iconForDatasource(ds.type))
                                 .foregroundStyle(Color.accentColor)
                                 .frame(width: 20)
@@ -1433,8 +1427,7 @@ struct SettingsView: View {
                             Spacer()
                             Text(labelForDatasource(ds.type))
                                 .font(.caption.weight(.medium))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
+                                .girafanaPillPadding()
                                 .background(Color.girafanaTertiaryFill, in: Capsule())
                                 .foregroundStyle(.secondary)
                         }
@@ -1609,7 +1602,7 @@ struct SettingsView: View {
         #endif
         let firing = appState.alertsByServer[server.id]?.firingCount ?? 0
 
-        HStack(spacing: 12) {
+        HStack(spacing: GirafanaSpacing.m) {
             Button {
                 #if os(macOS)
                 editingServer = server
@@ -1621,11 +1614,11 @@ struct SettingsView: View {
                 }
                 #endif
             } label: {
-                HStack(spacing: 11) {
+                HStack(spacing: GirafanaSpacing.m) {
                     ServerIdentityBadge(server: server, size: 28)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
+                        HStack(spacing: GirafanaSpacing.xs) {
                             Text(server.displayName)
                                 .font(.body.weight(showActiveState ? .semibold : .regular))
                                 .foregroundStyle(.primary)
@@ -1633,8 +1626,7 @@ struct SettingsView: View {
                             if showActiveState {
                                 Text("Active")
                                     .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .girafanaPillPadding(.small)
                                     .background(Color.accentColor.opacity(0.15), in: Capsule())
                                     // Primary text: accent text on its own light tint is under 4.5:1.
                                     .foregroundStyle(Color.primary)
@@ -1642,14 +1634,13 @@ struct SettingsView: View {
                             if firing > 0 {
                                 Text("\(firing)")
                                     .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .girafanaPillPadding(.small)
                                     .background(SemanticColor.red.swiftUIColor.opacity(0.16), in: Capsule())
                                     .foregroundStyle(SemanticColor.red.swiftUIColor)
                             }
                         }
 
-                        HStack(spacing: 5) {
+                        HStack(spacing: GirafanaSpacing.xs) {
                             Text(server.hostDisplay)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -1694,7 +1685,7 @@ struct SettingsView: View {
                 Image(systemName: "slider.horizontal.3")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .padding(6)
+                    .padding(GirafanaSpacing.xs)
                     .girafanaTouchArea()
             }
             .buttonStyle(.plain)

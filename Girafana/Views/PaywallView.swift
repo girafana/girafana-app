@@ -42,14 +42,14 @@ struct PaywallView: View {
     /// Apple TV has the whole screen and is read from the sofa: what Pro adds on the left, the
     /// plans and the buttons on the right, nothing to scroll. The Menu button closes it.
     private var content: some View {
-        HStack(alignment: .center, spacing: 64) {
-            VStack(alignment: .leading, spacing: 36) {
+        HStack(alignment: .center, spacing: GirafanaTVSpacing.xxxl) {
+            VStack(alignment: .leading, spacing: GirafanaTVSpacing.xl) {
                 tvHeaderSection
                 tvFeatureGrid
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(spacing: 28) {
+            VStack(spacing: GirafanaTVSpacing.l) {
                 if let highlightedFeature {
                     highlightedCallout(highlightedFeature)
                 }
@@ -71,22 +71,22 @@ struct PaywallView: View {
     }
 
     private var tvHeaderSection: some View {
-        HStack(alignment: .center, spacing: 36) {
+        HStack(alignment: .center, spacing: GirafanaTVSpacing.xl) {
             Image("GiraffeMascot")
                 .resizable()
                 .scaledToFill()
                 .frame(width: 130, height: 130)
-                .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+                .clipShape(.girafanaIcon(size: 130))
                 .shadow(color: Color.accentColor.opacity(0.25), radius: 24, y: 10)
 
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 18) {
+            VStack(alignment: .leading, spacing: GirafanaTVSpacing.sm) {
+                HStack(spacing: GirafanaTVSpacing.s) {
                     Text("Girafana Pro")
                         .font(.system(.title2, design: .rounded, weight: .bold))
                     Text("UNIVERSAL")
                         .font(.system(.caption2, design: .rounded, weight: .bold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, GirafanaTVSpacing.s)
+                        .padding(.vertical, GirafanaTVSpacing.xs)
                         .background(Color.accentColor.opacity(0.16), in: Capsule())
                         .foregroundStyle(Color.primary)
                 }
@@ -102,19 +102,19 @@ struct PaywallView: View {
     private var tvFeatureGrid: some View {
         LazyVGrid(
             columns: [
-                GridItem(.flexible(), spacing: 40, alignment: .topLeading),
+                GridItem(.flexible(), spacing: GirafanaTVSpacing.xl, alignment: .topLeading),
                 GridItem(.flexible(), alignment: .topLeading)
             ],
             alignment: .leading,
-            spacing: 26
+            spacing: GirafanaTVSpacing.m
         ) {
             ForEach(ProFeature.allCases) { feature in
-                HStack(alignment: .top, spacing: 16) {
+                HStack(alignment: .top, spacing: GirafanaTVSpacing.s) {
                     Image(systemName: feature.systemImage)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.accentColor)
                         .frame(width: 40)
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: GirafanaTVSpacing.xxs) {
                         Text(feature.title)
                             .font(.caption.weight(.semibold))
                         Text(feature.summary)
@@ -131,7 +131,7 @@ struct PaywallView: View {
     private var content: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 22) {
+                VStack(spacing: GirafanaSpacing.sectionGap) {
                     headerSection
 
                     if let highlightedFeature {
@@ -146,14 +146,13 @@ struct PaywallView: View {
 
                     legalFooterSection
                 }
-                .frame(maxWidth: 500)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 16)
+                .frame(maxWidth: GirafanaSpacing.readableWidth)
+                .girafanaPageMargins()
+                .padding(.vertical, GirafanaSpacing.l)
                 .frame(maxWidth: .infinity)
             }
             .background(Color.girafanaGroupedBackground)
-            .navigationTitle("Girafana Pro")
-            .girafanaInlineTitle()
+            .girafanaScreen("Girafana Pro")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
@@ -171,22 +170,21 @@ struct PaywallView: View {
     #endif
 
     private var headerSection: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: GirafanaSpacing.m) {
             Image("GiraffeMascot")
                 .resizable()
                 .scaledToFill()
                 .frame(width: 74, height: 74)
-                .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+                .clipShape(.girafanaIcon(size: 74))
                 .shadow(color: Color.accentColor.opacity(0.25), radius: 14, y: 6)
 
-            VStack(spacing: 6) {
-                HStack(spacing: 6) {
+            VStack(spacing: GirafanaSpacing.xs) {
+                HStack(spacing: GirafanaSpacing.xs) {
                     Text("Girafana Pro")
                         .font(.system(.title, design: .rounded, weight: .bold))
                     Text("UNIVERSAL")
                         .font(.system(.caption2, design: .rounded, weight: .bold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
+                        .girafanaPillPadding()
                         .background(Color.accentColor.opacity(0.16), in: Capsule())
                         // Primary text: accent text on its own light tint is under 4.5:1.
                         .foregroundStyle(Color.primary)
@@ -198,18 +196,18 @@ struct PaywallView: View {
                     .multilineTextAlignment(.center)
             }
         }
-        .padding(.top, 4)
+        .padding(.top, GirafanaSpacing.xxs)
     }
 
     private func highlightedCallout(_ feature: ProFeature) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: GirafanaSpacing.m) {
             Image(systemName: feature.systemImage)
                 .font(.headline)
                 .foregroundStyle(Color.accentColor)
                 .frame(width: 28, height: 28)
                 .background(Color.accentColor.opacity(0.14), in: .girafanaTile)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
                 Text(feature.title)
                     .font(.subheadline.weight(.semibold))
                 Text(feature.summary)
@@ -217,20 +215,22 @@ struct PaywallView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(13)
+        .padding(GirafanaSpacing.m)
         .frame(maxWidth: .infinity, alignment: .leading)
         .girafanaCard(tint: .accentColor)
     }
 
+    private static let featureIconSize: CGFloat = 24
+
     private var featureListSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(ProFeature.allCases.enumerated()), id: \.element.id) { idx, feature in
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: GirafanaSpacing.m) {
                     Image(systemName: feature.systemImage)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Color.accentColor)
-                        .frame(width: 24, height: 24)
-                    VStack(alignment: .leading, spacing: 2) {
+                        .frame(width: Self.featureIconSize, height: Self.featureIconSize)
+                    VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
                         Text(feature.title)
                             .font(.subheadline.weight(.semibold))
                         Text(feature.summary)
@@ -238,11 +238,10 @@ struct PaywallView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .girafanaCardRowPadding()
 
                 if idx < ProFeature.allCases.count - 1 {
-                    Divider().padding(.leading, 50)
+                    Divider().padding(.leading, GirafanaSpacing.cardPadding + Self.featureIconSize + GirafanaSpacing.m)
                 }
             }
         }
@@ -252,9 +251,9 @@ struct PaywallView: View {
     /// On Apple TV the plan in focus lifts, so the rows need room between them.
     private static var planSpacing: CGFloat {
         #if os(tvOS)
-        26
+        GirafanaTVSpacing.m
         #else
-        10
+        GirafanaSpacing.m
         #endif
     }
 
@@ -266,21 +265,20 @@ struct PaywallView: View {
                     selectedPlan = plan
                     purchases.errorMessage = nil
                 } label: {
-                    HStack(spacing: 12) {
+                    HStack(spacing: GirafanaSpacing.m) {
                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                             .font(.title3)
                             .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.5))
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
+                            HStack(spacing: GirafanaSpacing.xs) {
                                 Text(plan.displayName)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.primary)
                                 if let badge = plan.badge {
                                     Text(badge)
                                         .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
+                                        .girafanaPillPadding(.small)
                                         .background(
                                             (plan == .lifetime ? Color.accentColor : SemanticColor.green.swiftUIColor).opacity(0.16),
                                             in: Capsule()
@@ -297,7 +295,7 @@ struct PaywallView: View {
 
                         Spacer(minLength: 6)
 
-                        VStack(alignment: .trailing, spacing: 1) {
+                        VStack(alignment: .trailing, spacing: GirafanaSpacing.xxxs) {
                             Text(purchases.displayPrice(for: plan))
                                 .font(.headline.monospacedDigit())
                                 .foregroundStyle(.primary)
@@ -306,8 +304,7 @@ struct PaywallView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 13)
+                    .girafanaCardRowPadding()
                     .girafanaCard()
                     .overlay(
                         RoundedRectangle.girafanaCard
@@ -326,24 +323,24 @@ struct PaywallView: View {
     }
 
     private var ctaSection: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: GirafanaSpacing.m) {
             if let message = purchases.errorMessage ?? statusBanner {
                 Text(message)
                     .font(.footnote)
                     .foregroundStyle(purchases.errorMessage != nil ? .red : SemanticColor.green.swiftUIColor)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, GirafanaSpacing.s)
             }
 
             if purchases.isPro {
-                HStack(spacing: 8) {
+                HStack(spacing: GirafanaSpacing.s) {
                     Image(systemName: "checkmark.seal.fill")
                         .foregroundStyle(SemanticColor.green.swiftUIColor)
                     Text("Active: \(purchases.entitlement.statusSummary)")
                         .font(.subheadline.weight(.semibold))
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
+                .padding(.vertical, GirafanaSpacing.l)
                 .girafanaCard(tint: SemanticColor.green.swiftUIColor)
             } else {
                 Button {
@@ -355,7 +352,7 @@ struct PaywallView: View {
                         await handlePurchase()
                     }
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: GirafanaSpacing.s) {
                         if isPurchaseInFlight {
                             GirafanaSpinner(size: 14, lineWidth: 2, tint: .white)
                             Text("Processing…")
@@ -368,7 +365,7 @@ struct PaywallView: View {
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, GirafanaSpacing.xxs)
                 }
                 .buttonStyle(.borderedProminent)
                 .girafanaAccentFill()
@@ -395,7 +392,7 @@ struct PaywallView: View {
             }
             .paywallTextButtonStyle()
             .disabled(isBusy)
-            .padding(.top, 2)
+            .padding(.top, GirafanaSpacing.xxxs)
         }
     }
 
@@ -410,7 +407,7 @@ struct PaywallView: View {
     }
 
     private var legalFooterSection: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: GirafanaSpacing.s) {
             Text(
                 selectedPlan == .lifetime
                     ? "One-time Apple App Store purchase shared across your iPhone, iPad, and Mac via your Apple Account. Family Sharing supported."
@@ -420,7 +417,7 @@ struct PaywallView: View {
             .foregroundStyle(.secondary)
             .multilineTextAlignment(.center)
 
-            HStack(spacing: 14) {
+            HStack(spacing: GirafanaSpacing.l) {
                 Button("Privacy Promise") {
                     showingPrivacySheet = true
                 }
@@ -433,7 +430,7 @@ struct PaywallView: View {
             .font(.caption2.weight(.medium))
             .foregroundStyle(.secondary)
         }
-        .padding(.top, 2)
+        .padding(.top, GirafanaSpacing.xxxs)
     }
 
     private func handlePurchase() async {
@@ -510,8 +507,7 @@ struct PrivacyPromiseSheet: View {
                     }
                 }
             }
-            .navigationTitle("Privacy & Legal")
-            .girafanaInlineTitle()
+            .girafanaScreen("Privacy & Legal")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -524,13 +520,13 @@ struct PrivacyPromiseSheet: View {
     }
 
     private func privacyRow(icon: String, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: GirafanaSpacing.m) {
             Image(systemName: icon)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color.accentColor)
                 .frame(width: 22)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 3) {
+                .padding(.top, GirafanaSpacing.xxxs)
+            VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                 Text(detail)
@@ -538,6 +534,6 @@ struct PrivacyPromiseSheet: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, GirafanaSpacing.xxxs)
     }
 }

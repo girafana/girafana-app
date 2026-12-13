@@ -74,8 +74,7 @@ struct SendToAppleTVSheet: View {
                     chooser
                 }
             }
-            .navigationTitle("Sign In on Apple TV")
-            .navigationBarTitleDisplayMode(.inline)
+            .girafanaScreen("Sign In on Apple TV")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     if !isSent {
@@ -104,7 +103,7 @@ struct SendToAppleTVSheet: View {
             Section {
                 ForEach(sendable) { server in
                     Toggle(isOn: binding(for: server.id)) {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
                             Text(server.displayName)
                             Text(server.baseURL)
                                 .font(.caption)
@@ -122,7 +121,7 @@ struct SendToAppleTVSheet: View {
     }
 
     private var connecting: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: GirafanaSpacing.l) {
             ProgressView()
             Text("Connecting to your Apple TV…")
                 .foregroundStyle(.secondary)
@@ -133,7 +132,7 @@ struct SendToAppleTVSheet: View {
     /// The code the TV shows too, if it's the TV this iPhone reached. Nothing secret has left
     /// this iPhone yet.
     private func comparing(_ code: String) -> some View {
-        VStack(spacing: 24) {
+        VStack(spacing: GirafanaSpacing.xxl) {
             codeView(code)
             Text("Look at your Apple TV. Tap Send only if it shows this code.")
                 .font(.callout)
@@ -150,13 +149,13 @@ struct SendToAppleTVSheet: View {
             .controlSize(.large)
             .disabled(isConfirmingOwner)
         }
-        .padding(32)
+        .padding(GirafanaSpacing.xxxl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     /// Sent; the TV asks the person there.
     private func waiting(_ code: String) -> some View {
-        VStack(spacing: 24) {
+        VStack(spacing: GirafanaSpacing.xxl) {
             codeView(code)
             Text("To finish, select Sign In on your Apple TV.")
                 .font(.callout)
@@ -165,7 +164,7 @@ struct SendToAppleTVSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
             ProgressView()
         }
-        .padding(32)
+        .padding(GirafanaSpacing.xxxl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -178,7 +177,7 @@ struct SendToAppleTVSheet: View {
     }
 
     private func stopped(_ message: String) -> some View {
-        VStack(spacing: 20) {
+        VStack(spacing: GirafanaSpacing.xl) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.largeTitle)
                 .foregroundStyle(.orange)
@@ -194,7 +193,7 @@ struct SendToAppleTVSheet: View {
             }
             .buttonStyle(.borderedProminent)
         }
-        .padding(32)
+        .padding(GirafanaSpacing.xxxl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -203,7 +202,7 @@ struct SendToAppleTVSheet: View {
             Section {
                 ForEach(reply.results, id: \.id) { result in
                     if let error = result.error {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: GirafanaSpacing.xxs) {
                             Label(result.name, systemImage: "xmark.circle.fill")
                                 .foregroundStyle(.red)
                             Text(error)

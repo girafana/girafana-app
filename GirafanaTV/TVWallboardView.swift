@@ -165,12 +165,12 @@ private struct TVWallboardHeader: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 36) {
-                VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: GirafanaTVSpacing.xl) {
+                VStack(alignment: .leading, spacing: GirafanaTVSpacing.xs) {
                     Text(summary?.title ?? "Girafana")
                         .font(.title3.weight(.bold))
                         .lineLimit(1)
-                    HStack(spacing: 12) {
+                    HStack(spacing: GirafanaTVSpacing.sm) {
                         if let server = appState.activeServer {
                             Circle()
                                 .fill(server.color.swiftUIColor)
@@ -192,8 +192,8 @@ private struct TVWallboardHeader: View {
                 if appState.firingAlertCount > 0 {
                     Label("\(appState.firingAlertCount) firing", systemImage: "bell.badge.fill")
                         .font(.callout.weight(.semibold))
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, GirafanaTVSpacing.m)
+                        .padding(.vertical, GirafanaTVSpacing.sm)
                         .background(SemanticColor.red.swiftUIColor, in: Capsule())
                         .foregroundStyle(.white)
                 }
@@ -201,8 +201,8 @@ private struct TVWallboardHeader: View {
                 if appState.tvShowsServerWithoutPro(isPro: purchases.isPro) {
                     Label("Girafana Pro needed", systemImage: "lock.fill")
                         .font(.callout.weight(.semibold))
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, GirafanaTVSpacing.m)
+                        .padding(.vertical, GirafanaTVSpacing.sm)
                         .background(.regularMaterial, in: Capsule())
                 }
 
@@ -213,8 +213,8 @@ private struct TVWallboardHeader: View {
                         systemImage: "exclamationmark.triangle.fill"
                     )
                     .font(.callout.weight(.semibold))
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, GirafanaTVSpacing.m)
+                    .padding(.vertical, GirafanaTVSpacing.sm)
                     .background(SemanticColor.orange.swiftUIColor, in: Capsule())
                     .foregroundStyle(.black)
                 }
@@ -232,7 +232,7 @@ private struct TVWallboardHeader: View {
                         .font(.title3.weight(.semibold).monospacedDigit())
                 }
             }
-            .padding(.bottom, 18)
+            .padding(.bottom, GirafanaTVSpacing.s)
 
             if appState.isRotating {
                 ZStack(alignment: .leading) {
@@ -249,7 +249,7 @@ private struct TVWallboardHeader: View {
     }
 
     private var rotationStatus: some View {
-        VStack(alignment: .trailing, spacing: 4) {
+        VStack(alignment: .trailing, spacing: GirafanaTVSpacing.xxs) {
             if let position = appState.rotationCurrentPosition {
                 Text("\(position.index) of \(position.total)")
                     .font(.callout.weight(.semibold).monospacedDigit())
@@ -273,7 +273,7 @@ private struct TVWallboardHeader: View {
     }
 
     private var controls: some View {
-        HStack(spacing: 20) {
+        HStack(spacing: GirafanaTVSpacing.m) {
             Button(action: onPrevious) {
                 Image(systemName: "backward.end.fill")
             }

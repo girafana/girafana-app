@@ -5,7 +5,7 @@ struct TVDashboardsView: View {
     @Environment(AppState.self) private var appState
     @Environment(PurchaseManager.self) private var purchases
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 48, alignment: .top), count: 4)
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: GirafanaTVSpacing.cardGap, alignment: .top), count: 4)
 
     private var sortedDashboards: [DashboardSummary] {
         let favorites = appState.favorites
@@ -38,7 +38,7 @@ struct TVDashboardsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 56) {
+            VStack(alignment: .leading, spacing: GirafanaTVSpacing.sectionGap) {
                 if appState.tvShowsServerWithoutPro(isPro: purchases.isPro) {
                     Button {
                         appState.presentPaywall(for: .appleTV)
@@ -66,21 +66,21 @@ struct TVDashboardsView: View {
                         .frame(maxWidth: .infinity, minHeight: 400)
                     }
                 } else {
-                    LazyVGrid(columns: columns, spacing: 48) {
+                    LazyVGrid(columns: columns, spacing: GirafanaTVSpacing.cardGap) {
                         ForEach(sortedDashboards) { dashboard in
                             dashboardCard(dashboard)
                         }
                     }
                 }
             }
-            .padding(.vertical, 24)
+            .padding(.vertical, GirafanaTVSpacing.pageVertical)
         }
     }
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 40) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 16) {
+        HStack(alignment: .center, spacing: GirafanaTVSpacing.xl) {
+            VStack(alignment: .leading, spacing: GirafanaTVSpacing.xs) {
+                HStack(spacing: GirafanaTVSpacing.s) {
                     if let server = appState.activeServer {
                         Circle()
                             .fill(server.color.swiftUIColor)
@@ -113,7 +113,7 @@ struct TVDashboardsView: View {
         return Button {
             open(dashboard)
         } label: {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: GirafanaTVSpacing.s) {
                 HStack {
                     Image(systemName: dashboard.iconName)
                         .font(.title3)
@@ -138,7 +138,7 @@ struct TVDashboardsView: View {
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 190, alignment: .topLeading)
-            .padding(28)
+            .padding(GirafanaTVSpacing.cardPadding)
         }
         .buttonStyle(.card)
         .contextMenu {

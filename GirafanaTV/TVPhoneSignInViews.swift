@@ -17,7 +17,7 @@ struct TVPhoneSignInLayout<Form: View>: View {
                     signIn.decide(approved, for: approval.id)
                 }
             } else {
-                HStack(alignment: .top, spacing: 80) {
+                HStack(alignment: .top, spacing: GirafanaTVSpacing.hero) {
                     TVPhoneSignInPanel(signIn: signIn)
                     form()
                 }
@@ -62,7 +62,7 @@ struct TVPhoneSignInPanel: View {
     let signIn: TVPhoneSignIn?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 32) {
+        VStack(alignment: .leading, spacing: GirafanaTVSpacing.l) {
             Text("Sign In with Your iPhone")
                 .font(.title3.weight(.semibold))
 
@@ -73,7 +73,7 @@ struct TVPhoneSignInPanel: View {
             } else if let signIn, signIn.isBusy {
                 // An iPhone has taken the code, so it's used up: no code shows until this
                 // handover signs in or ends.
-                HStack(spacing: 16) {
+                HStack(spacing: GirafanaTVSpacing.s) {
                     GirafanaSpinner(size: 28)
                     Text(signIn.status == .signingIn ? "Signing in…" : "Waiting for your iPhone…")
                 }
@@ -91,8 +91,8 @@ struct TVPhoneSignInPanel: View {
                     }
                 }
                 .frame(width: 400, height: 400)
-                .padding(32)
-                .background(.white, in: RoundedRectangle(cornerRadius: 32, style: .continuous))
+                .padding(GirafanaTVSpacing.l)
+                .background(.white, in: .girafanaCard)
                 .accessibilityElement()
                 .accessibilityLabel("QR code for signing in with your iPhone")
 
@@ -105,7 +105,7 @@ struct TVPhoneSignInPanel: View {
                 case .failed(let message):
                     warning(message)
                 default:
-                    HStack(spacing: 16) {
+                    HStack(spacing: GirafanaTVSpacing.s) {
                         GirafanaSpinner(size: 28)
                         Text("Waiting for your iPhone…")
                     }
@@ -146,7 +146,7 @@ struct TVPhoneSignInApprovalView: View {
                 waitingForSend
             }
         }
-        .padding(60)
+        .padding(GirafanaTVSpacing.xxxl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Safer to land on the button that does nothing.
         .defaultFocus($focused, .decline)
@@ -155,10 +155,10 @@ struct TVPhoneSignInApprovalView: View {
 
     /// Nothing has come yet: the person checks the code on the iPhone and sends from there.
     private var waitingForSend: some View {
-        VStack(spacing: 48) {
+        VStack(spacing: GirafanaTVSpacing.xxl) {
             Text("Sign In with Your iPhone")
                 .font(.title2.weight(.semibold))
-            VStack(spacing: 12) {
+            VStack(spacing: GirafanaTVSpacing.sm) {
                 code
                 Text("On your iPhone, tap Send only if it shows this code.")
                     .font(.callout)
@@ -170,11 +170,11 @@ struct TVPhoneSignInApprovalView: View {
     }
 
     private func servers(_ steps: [TVPairing.Step]) -> some View {
-        VStack(spacing: 48) {
+        VStack(spacing: GirafanaTVSpacing.xxl) {
             Text(steps.count == 1 ? "Sign In to This Server?" : "Sign In to These Servers?")
                 .font(.title2.weight(.semibold))
 
-            VStack(spacing: 12) {
+            VStack(spacing: GirafanaTVSpacing.sm) {
                 code
                 Text("Sign in only if your iPhone shows this code.")
                     .font(.callout)
@@ -182,8 +182,8 @@ struct TVPhoneSignInApprovalView: View {
             }
 
             LazyVGrid(
-                columns: Array(repeating: GridItem(.flexible(), spacing: 48), count: steps.count > 5 ? 2 : 1),
-                spacing: 20
+                columns: Array(repeating: GridItem(.flexible(), spacing: GirafanaTVSpacing.xxl), count: steps.count > 5 ? 2 : 1),
+                spacing: GirafanaTVSpacing.m
             ) {
                 ForEach(steps, id: \.server.id) { step in
                     row(step)
@@ -191,7 +191,7 @@ struct TVPhoneSignInApprovalView: View {
             }
             .frame(maxWidth: steps.count > 5 ? 1500 : 1000)
 
-            HStack(spacing: 48) {
+            HStack(spacing: GirafanaTVSpacing.xxl) {
                 Button("Don’t Sign In") { decide(false) }
                     .focused($focused, equals: .decline)
                 Button("Sign In") { decide(true) }
@@ -209,8 +209,8 @@ struct TVPhoneSignInApprovalView: View {
     }
 
     private func row(_ step: TVPairing.Step) -> some View {
-        HStack(spacing: 24) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: GirafanaTVSpacing.m) {
+            VStack(alignment: .leading, spacing: GirafanaTVSpacing.xxs) {
                 Text(TVPhoneSignIn.displayName(of: step.server))
                     .font(.headline)
                     .lineLimit(1)
@@ -223,8 +223,8 @@ struct TVPhoneSignInApprovalView: View {
             Spacer(minLength: 24)
             Text(tag(for: step))
                 .font(.caption.weight(.semibold))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
+                .padding(.horizontal, GirafanaTVSpacing.s)
+                .padding(.vertical, GirafanaTVSpacing.xs)
                 .background(.regularMaterial, in: Capsule())
         }
         .accessibilityElement(children: .combine)

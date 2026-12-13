@@ -334,7 +334,7 @@ struct DashboardDetailView: View {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
                         .foregroundStyle(.red)
-                        .padding(12)
+                        .padding(GirafanaSpacing.m)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .girafanaCard(tint: .red)
                 }
@@ -356,7 +356,7 @@ struct DashboardDetailView: View {
                                         )
                                     }
                                 } label: {
-                                    HStack(spacing: 6) {
+                                    HStack(spacing: GirafanaSpacing.xs) {
                                         Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                                             .font(.system(size: max(10, metrics.badgeFontSize), weight: .semibold))
                                             .foregroundStyle(.secondary)
@@ -367,8 +367,7 @@ struct DashboardDetailView: View {
                                         if isCollapsed {
                                             Text("\(section.panelCount) \(section.panelCount == 1 ? "panel" : "panels")")
                                                 .font(.caption2.weight(.semibold))
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 2)
+                                                .girafanaPillPadding(.small)
                                                 .background(Color.girafanaTertiaryFill, in: Capsule())
                                                 .foregroundStyle(.secondary)
                                         }
@@ -378,8 +377,8 @@ struct DashboardDetailView: View {
                                     .girafanaTouchArea()
                                 }
                                 .buttonStyle(.plain)
-                                .padding(.top, 8)
-                                .padding(.horizontal, 2)
+                                .padding(.top, GirafanaSpacing.s)
+                                .padding(.horizontal, GirafanaSpacing.xxxs)
                                 .help(isCollapsed ? "Expand section" : "Collapse section")
                                 .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
                                 .accessibilityAddTraits(.isHeader)
@@ -440,8 +439,8 @@ struct DashboardDetailView: View {
                 }
             }
             .padding(.horizontal, metrics.horizontalInset)
-            .padding(.top, 10)
-            .padding(.bottom, 32)
+            .padding(.top, GirafanaSpacing.m)
+            .padding(.bottom, GirafanaSpacing.xxxl)
         }
         .girafanaWallboardAutoScroll(
             appState.rotationPrefs.scroll,
@@ -537,7 +536,7 @@ struct DashboardDetailView: View {
     }
 
     private var timeRangeBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: GirafanaSpacing.s) {
             Picker("Time Range", selection: Binding(
                 get: { activeTimeRange },
                 set: { preset in
@@ -574,11 +573,11 @@ struct DashboardDetailView: View {
         let currentVars = activeVariableValues
         let currentOptions = activeDynamicVariableOptions
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: GirafanaSpacing.s) {
                 ForEach(vars) { v in
                     let options = v.customOptions.isEmpty ? (currentOptions[v.name] ?? []) : v.customOptions
                     if v.type == "textbox" {
-                        HStack(spacing: 6) {
+                        HStack(spacing: GirafanaSpacing.xs) {
                             Image(systemName: "magnifyingglass")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -608,8 +607,7 @@ struct DashboardDetailView: View {
                                 .accessibilityLabel("Clear \(v.displayLabel)")
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .girafanaPillPadding()
                         .background(Color.girafanaCardBackground, in: Capsule())
                     } else if !options.isEmpty {
                         let allVal = v.allValue ?? ".+"
@@ -629,7 +627,7 @@ struct DashboardDetailView: View {
                                 }
                             }
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: GirafanaSpacing.xxs) {
                                 Text("\(v.displayLabel):")
                                     .foregroundStyle(.secondary)
                                 // Primary text: accent text on its own light tint is under 4.5:1.
@@ -642,8 +640,7 @@ struct DashboardDetailView: View {
                                     .foregroundStyle(.tertiary)
                             }
                             .font(.caption)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .girafanaPillPadding()
                             .background(
                                 isAll ? Color.girafanaCardBackground : Color.accentColor.opacity(0.14),
                                 in: Capsule()
@@ -656,7 +653,7 @@ struct DashboardDetailView: View {
                 }
             }
             // Room inside the clip for the chips' 44 pt touch areas; taken back outside.
-            .padding(.vertical, 8)
+            .padding(.vertical, GirafanaSpacing.s)
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .girafanaTrailingFade()
@@ -2334,28 +2331,26 @@ private struct DashboardFreshnessBadge: View {
         let ageText = Self.formatAge(age)
 
         if isRefreshing {
-            HStack(spacing: 5) {
+            HStack(spacing: GirafanaSpacing.xs) {
                 GirafanaSpinner(size: 10, lineWidth: 1.6)
                 Text(age >= staleThreshold ? "Updating · \(ageText)" : "Updating")
                     .font(.caption2.weight(.medium).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
+            .girafanaPillPadding()
             .background(Color.girafanaTertiaryFill, in: Capsule())
             .fixedSize()
             .accessibilityLabel("Updating dashboard data")
         } else if isStale {
             let tint: Color = refreshFailed ? SemanticColor.orange.swiftUIColor : .secondary
-            let label = HStack(spacing: 4) {
+            let label = HStack(spacing: GirafanaSpacing.xxs) {
                 Image(systemName: refreshFailed ? "clock.badge.exclamationmark" : "clock.arrow.circlepath")
                     .font(.caption2.weight(.semibold))
                 Text("Stale · \(ageText)")
                     .font(.caption2.weight(.semibold).monospacedDigit())
             }
             .foregroundStyle(refreshFailed ? tint : .primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
+            .girafanaPillPadding()
             .background(
                 refreshFailed ? tint.opacity(0.14) : Color.girafanaTertiaryFill,
                 in: Capsule()
@@ -2402,20 +2397,19 @@ private struct RotationStatusBanner: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: GirafanaSpacing.m) {
                 Circle()
                     .fill(appState.isRotationPaused ? SemanticColor.orange.swiftUIColor : SemanticColor.green.swiftUIColor)
                     .frame(width: 8, height: 8)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: GirafanaSpacing.xxxs) {
+                    HStack(spacing: GirafanaSpacing.xs) {
                         Text(appState.isRotationPaused ? "Rotation Paused" : "Auto-Rotating")
                             .font(.caption.weight(.semibold))
                         if let pos = appState.rotationCurrentPosition {
                             Text("\(pos.index)/\(pos.total)")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
+                                .girafanaPillPadding(.small)
                                 .background(Color.accentColor.opacity(0.15), in: Capsule())
                                 // Primary text: accent text on its own light tint is under 4.5:1.
                                 .foregroundStyle(Color.primary)
@@ -2428,7 +2422,7 @@ private struct RotationStatusBanner: View {
 
                 Spacer(minLength: 6)
 
-                HStack(spacing: 8) {
+                HStack(spacing: GirafanaSpacing.s) {
                     Button {
                         appState.advanceRotation(step: -1)
                     } label: {
@@ -2469,8 +2463,7 @@ private struct RotationStatusBanner: View {
                     } label: {
                         Text(appState.rotationPrefs.interval.label)
                             .font(.caption2.weight(.semibold).monospacedDigit())
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
+                            .girafanaPillPadding()
                             .background(Color.girafanaTertiaryFill, in: Capsule())
                             .girafanaTouchArea()
                     }
@@ -2490,8 +2483,8 @@ private struct RotationStatusBanner: View {
                     .accessibilityLabel("Stop Rotation")
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.horizontal, GirafanaSpacing.m)
+            .padding(.vertical, GirafanaSpacing.s)
 
             ZStack(alignment: .leading) {
                 Rectangle().fill(Color.accentColor.opacity(0.14))
@@ -2590,7 +2583,7 @@ private struct DashboardNavigationChrome: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .navigationTitle(summary.title)
+            .girafanaScreen(summary.title)
             #if os(macOS)
             .navigationSubtitle(
                 (serverID != nil && appState.hasMultipleServers)
@@ -2598,7 +2591,6 @@ private struct DashboardNavigationChrome: ViewModifier {
                     : ""
             )
             #endif
-            .girafanaInlineTitle()
             .girafanaHideCompactTabBar(isCompact: !usesSidebarLayout)
             #if os(iOS)
             .modifier(
